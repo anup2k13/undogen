@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
@@ -9,10 +10,7 @@ interface Comment { id: string; todoId: string; text: string; createdAt: string 
  * In-memory Todo API used by the demo and the tests.
  * It contains two deliberately planted reversibility bugs (marked BUG below).
  */
-export async function startTodoServer(
-  port = 0,
-  options: { prefix?: string } = {},
-): Promise<{ url: string; close: () => Promise<void>; sentReminders: string[] }> {
+export async function startTodoServer(port = 0): Promise<{ url: string; close: () => Promise<void>; sentReminders: string[] }> {
   const todos = new Map<string, Todo>();
   const comments = new Map<string, Comment>();
   const sentReminders: string[] = [];
@@ -22,18 +20,11 @@ export async function startTodoServer(
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      if (options.prefix) {
-        if (!url.pathname.startsWith(options.prefix + '/')) {
-          res.writeHead(404, { 'content-type': 'application/json' });
-          return res.end(JSON.stringify({ error: `not under ${options.prefix}` }));
-        }
-        url.pathname = url.pathname.slice(options.prefix.length);
-      }
       const parts = url.pathname.split('/').filter(Boolean);
       const method = req.method ?? 'GET';
       const body = await readJson(req);
-      const send = (status: number, data?: unknown) => {
-        res.writeHead(status, data === undefined ? {} : { 'content-type': 'application/json' });
+      const send = (status: number, data?: unknown, headers: Record<string, string> = {}) => {
+        res.writeHead(status, data === undefined ? headers : { 'content-type': 'application/json', ...headers });
         res.end(data === undefined ? undefined : JSON.stringify(data));
       };
 
@@ -53,9 +44,13 @@ export async function startTodoServer(
       const todo = todos.get(parts[1]!);
       if (!todo) return send(404, { error: 'todo not found' });
 
-      // /todos/{id}
+      // /todos/{id}  (supports conditional writes: ETag on GET, If-Match on PUT/PATCH)
       if (parts.length === 2) {
-        if (method === 'GET') return send(200, todo);
+        if (method === 'GET') return send(200, todo, { etag: etagOf(todo) });
+        const ifMatch = req.headers['if-match'];
+        if (ifMatch && (method === 'PUT' || method === 'PATCH') && ifMatch !== etagOf(todo)) {
+          return send(412, { error: 'precondition failed' });
+        }
         if (method === 'PUT') {
           if (typeof body?.title !== 'string') return send(400, { error: 'title is required' });
           Object.assign(todo, { title: body.title, done: !!body.done, updatedAt: now() });
@@ -132,14 +127,16 @@ export async function startTodoServer(
   };
 }
 
+function etagOf(todo: Todo): string {
+  return `"${createHash('sha1').update(JSON.stringify(todo)).digest('hex').slice(0, 16)}"`;
+}
+
 async function readJson(req: IncomingMessage): Promise<any> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
   if (!chunks.length) return {};
   try {
-    const text = Buffer.concat(chunks).toString('utf8');
-    if (/form-urlencoded/.test(req.headers['content-type'] ?? '')) return Object.fromEntries(new URLSearchParams(text));
-    return JSON.parse(text);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     return {};
   }

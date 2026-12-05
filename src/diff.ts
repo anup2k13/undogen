@@ -1,98 +1,110 @@
-/** Structural state comparison shared by the verifier and safe undo. */
+import type { Analysis, InversePlan, Reversibility } from './types.js';
 
-export const DEFAULT_IGNORED_FIELDS = [
-  'createdAt', 'updatedAt', 'created_at', 'updated_at', 'modifiedAt', 'modified_at',
-  'lastModified', 'last_modified', 'etag', 'ETag',
-];
+/** Higher is better: what an agent can rely on. Unknown ranks above irreversible only in that it might be fixed by a declaration. */
+const RANK: Record<Reversibility, number> = { reversible: 3, compensable: 2, unknown: 1, irreversible: 0 };
 
-export interface StateDiff {
-  /** The GET route whose response differed, e.g. "GET /todos/{todoId}/comments". */
-  resource: string;
-  /** JSON path inside the response, e.g. "$[0].done" or "status". */
+export type ChangeKind = 'regressed' | 'improved' | 'inverse-changed';
+
+export interface PlanChange {
+  operationId: string;
+  method: string;
   path: string;
-  before: unknown;
-  after: unknown;
+  kind: ChangeKind;
+  from: Pick<InversePlan, 'reversibility' | 'strategy'> & { inverse?: string };
+  to: Pick<InversePlan, 'reversibility' | 'strategy'> & { inverse?: string };
+  reason: string;
 }
 
-const SNAPSHOT_MISSING = Symbol('missing');
-
-export interface NormalizeOptions {
-  ignore: Set<string>;
-  /** Keys that identify records; dropped (and arrays compared as multisets) when identities change. */
-  identityKeys?: Set<string>;
+export interface AnalysisDiff {
+  from: { title: string; version: string };
+  to: { title: string; version: string };
+  /** New write operations, with how they can be undone. */
+  added: InversePlan[];
+  /** Write operations that no longer exist. */
+  removed: InversePlan[];
+  changed: PlanChange[];
+  summary: { added: number; addedGated: number; removed: number; regressed: number; improved: number; inverseChanged: number };
 }
 
-/** Compare two values and return every leaf-level difference, as JSON paths. */
-export function diffValues(before: unknown, after: unknown, opts: NormalizeOptions, resource = ''): StateDiff[] {
-  const diffs: StateDiff[] = [];
-  deepDiff(normalize(before, opts), normalize(after, opts), '$', (path, x, y) => diffs.push({ resource, path, before: x, after: y }));
-  return diffs;
-}
+const describeInverse = (p: InversePlan) => (p.inverse ? `${p.inverse.method.toUpperCase()} ${p.inverse.path}` : undefined);
+const brief = (p: InversePlan) => ({ reversibility: p.reversibility, strategy: p.strategy, inverse: describeInverse(p) });
 
-type State = Map<string, { status: number; data: unknown }>;
+/**
+ * Compare the compiled plans of two versions of an API. Operations are matched
+ * by operationId, falling back to method + path when an id was renamed.
+ * A change is a regression when an operation becomes harder to undo
+ * (reversible → compensable → unknown → irreversible).
+ */
+export function diffAnalyses(before: Analysis, after: Analysis): AnalysisDiff {
+  const key = (p: InversePlan) => `${p.method} ${p.path}`;
+  const oldById = new Map(before.plans.map((p) => [p.operationId, p]));
+  const oldByRoute = new Map(before.plans.map((p) => [key(p), p]));
+  const matched = new Set<InversePlan>();
+  const added: InversePlan[] = [];
+  const changed: PlanChange[] = [];
 
-/** Compare two snapshots and return every leaf-level difference. */
-export function diffStates(
-  before: State,
-  after: State,
-  opts: NormalizeOptions,
-): StateDiff[] {
-  const diffs: StateDiff[] = [];
-  for (const [resource, b] of before) {
-    const a = after.get(resource);
-    if (!a) continue;
-    if (b.status !== a.status) {
-      diffs.push({ resource, path: 'status', before: b.status, after: a.status });
+  for (const p of after.plans) {
+    const old = oldById.get(p.operationId) ?? oldByRoute.get(key(p));
+    if (!old || matched.has(old)) {
+      added.push(p);
       continue;
     }
-    deepDiff(normalize(b.data, opts), normalize(a.data, opts), '$', (path, x, y) =>
-      diffs.push({ resource, path, before: x, after: y }),
-    );
+    matched.add(old);
+    const base = { operationId: p.operationId, method: p.method.toUpperCase(), path: p.path, from: brief(old), to: brief(p) };
+    const delta = RANK[p.reversibility] - RANK[old.reversibility];
+    if (delta < 0) {
+      changed.push({ ...base, kind: 'regressed', reason: p.reasons[0] ?? `now ${p.reversibility}` });
+    } else if (delta > 0) {
+      changed.push({ ...base, kind: 'improved', reason: p.reasons[0] ?? `now ${p.reversibility}` });
+    } else if (describeInverse(old) !== describeInverse(p) || old.inverse?.operationId !== p.inverse?.operationId) {
+      changed.push({ ...base, kind: 'inverse-changed', reason: p.reasons[0] ?? 'the inverse request changed' });
+    }
   }
-  return diffs;
+  const removed = before.plans.filter((p) => !matched.has(p));
+  const gated = (p: InversePlan) => p.reversibility === 'irreversible' || p.reversibility === 'unknown';
+  return {
+    from: before.spec,
+    to: after.spec,
+    added,
+    removed,
+    changed,
+    summary: {
+      added: added.length,
+      addedGated: added.filter(gated).length,
+      removed: removed.length,
+      regressed: changed.filter((c) => c.kind === 'regressed').length,
+      improved: changed.filter((c) => c.kind === 'improved').length,
+      inverseChanged: changed.filter((c) => c.kind === 'inverse-changed').length,
+    },
+  };
 }
 
-export function normalize(value: unknown, opts: NormalizeOptions): unknown {
-  if (Array.isArray(value)) {
-    const items = value.map((v) => normalize(v, opts));
-    // Without stable identities, order is meaningless: compare as a multiset.
-    return opts.identityKeys ? items.sort((x, y) => stable(x).localeCompare(stable(y))) : items;
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (opts.ignore.has(k) || opts.identityKeys?.has(k)) continue;
-      out[k] = normalize(v, opts);
+/** A Markdown summary, e.g. for a pull request comment. */
+export function diffToMarkdown(d: AnalysisDiff): string {
+  const s = d.summary;
+  const out = [
+    `### Reversibility changes: ${d.from.title} ${d.from.version} → ${d.to.version}`,
+    '',
+    `**${s.regressed} regressed** · ${s.improved} improved · ${s.inverseChanged} inverse changed · ${s.added} added (${s.addedGated} gated) · ${s.removed} removed`,
+    '',
+  ];
+  const rows = (title: string, list: PlanChange[]) => {
+    if (!list.length) return;
+    out.push(`#### ${title}`, '', '| Operation | Route | Before | After | Why |', '|---|---|---|---|---|');
+    for (const c of list) {
+      const cell = (x: PlanChange['from']) => `${x.reversibility}${x.inverse ? ` (${x.inverse})` : ''}`;
+      out.push(`| \`${c.operationId}\` | \`${c.method} ${c.path}\` | ${cell(c.from)} | ${cell(c.to)} | ${c.reason.replace(/\|/g, '\\|')} |`);
     }
-    return out;
+    out.push('');
+  };
+  rows('Regressed: harder to undo', d.changed.filter((c) => c.kind === 'regressed'));
+  rows('Inverse changed', d.changed.filter((c) => c.kind === 'inverse-changed'));
+  rows('Improved', d.changed.filter((c) => c.kind === 'improved'));
+  if (d.added.length) {
+    out.push('#### New write operations', '', '| Operation | Route | Undo |', '|---|---|---|');
+    for (const p of d.added) out.push(`| \`${p.operationId}\` | \`${p.method.toUpperCase()} ${p.path}\` | ${p.reversibility}${p.inverse ? ` via \`${p.inverse.operationId}\`` : ''} |`);
+    out.push('');
   }
-  return value;
-}
-
-export function stable(v: unknown): string {
-  return JSON.stringify(v, (_, x) =>
-    x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort()) : x,
-  );
-}
-
-function deepDiff(a: unknown, b: unknown, path: string, emit: (p: string, a: unknown, b: unknown) => void): void {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    const n = Math.max(a.length, b.length);
-    for (let i = 0; i < n; i++) {
-      deepDiff(i < a.length ? a[i] : SNAPSHOT_MISSING, i < b.length ? b[i] : SNAPSHOT_MISSING, `${path}[${i}]`, emit);
-    }
-    return;
-  }
-  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
-    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-    for (const k of keys) {
-      const ao = a as Record<string, unknown>;
-      const bo = b as Record<string, unknown>;
-      deepDiff(k in ao ? ao[k] : SNAPSHOT_MISSING, k in bo ? bo[k] : SNAPSHOT_MISSING, `${path}.${k}`, emit);
-    }
-    return;
-  }
-  if (stable(a) !== stable(b)) {
-    emit(path, a === SNAPSHOT_MISSING ? undefined : a, b === SNAPSHOT_MISSING ? undefined : b);
-  }
+  if (d.removed.length) out.push(`Removed: ${d.removed.map((p) => `\`${p.operationId}\``).join(', ')}`, '');
+  return out.join('\n');
 }

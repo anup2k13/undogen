@@ -1,20 +1,30 @@
 export { analyze, planOperation, tokenize, type AnalyzeOptions } from './analyze.js';
-export { loadSpec, parseSpec } from './spec.js';
-export { readJournal, appendJournalEvent, type JournalEvent } from './journal.js';
+export { loadSpec, parseSpec, normalizeSchema, type LoadOptions, type ParseOptions } from './spec.js';
 export {
   UndoableClient,
   IrreversibleOperationError,
+  ReplayBlockedError,
   UndoError,
-  UndoConflictError,
-  type UndoOptions,
+  ConflictError,
+  DependencyError,
+  MemoryJournalStore,
+  FileJournalStore,
   type CallInput,
+  type CapturedChildren,
   type ClientOptions,
+  type Conflict,
+  type EntryStatus,
   type HttpResult,
+  type IrreversibleContext,
   type JournalEntry,
+  type JournalStore,
+  type OutgoingRequest,
   type ResolvedRequest,
+  type UndoOptions,
 } from './runtime.js';
 export {
   verify,
+  diffStates,
   synthesize,
   DEFAULT_IGNORED_FIELDS,
   type Fixture,
@@ -25,10 +35,15 @@ export {
   type VerifyOptions,
   type VerifyReport,
 } from './verify.js';
-export { diffStates, diffValues } from './diff.js';
-export { formatAnalysis, formatJournal, toMarkdown, toBadge } from './report.js';
+export { formatAnalysis, toMarkdown, toBadge } from './report.js';
 export { VERSION } from './version.js';
 export type * from './types.js';
-export { createMcpServer, serveStdio, type McpOptions } from './mcp.js';
-export { generateFixtures, type InitOptions, type InitResult } from './init.js';
-export { createWrapServer, planTools, inspectServer, wrapStdio, type WrapConfig, type WrapOptions, type ToolPlan, type ToolDeclaration } from './wrap.js';
+export { formatResultLine, formatSummary, toJUnit, toSarif, toHtml, analysisToHtml, redactReport } from './report.js';
+export { annotate, toArazzo, toBundle, toDeclaration, toLink, type AnnotateOptions } from './export.js';
+export { learn, candidateIds, type LearnAttempt, type LearnOptions, type LearnResult } from './learn.js';
+export { initFiles, type InitResult } from './init.js';
+export { toolDefinitions, toolName, describeEntry, type ToolAnnotations, type ToolDefinition, type ToolOptions } from './tools.js';
+export { diffAnalyses, diffToMarkdown, type AnalysisDiff, type ChangeKind, type PlanChange } from './diff.js';
+export { lint, type LintFinding, type LintSeverity } from './lint.js';
+export { typed, generateTypes, schemaToTs, type OperationTypes, type TypedInput } from './typegen.js';
+// The MCP server lives at 'undogen/mcp' so the core library does not load the MCP SDK.

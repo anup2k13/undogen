@@ -3,16 +3,17 @@
 [![CI](https://github.com/anup2k13/undogen/actions/workflows/ci.yml/badge.svg)](https://github.com/anup2k13/undogen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Compile undo operations from any OpenAPI or Swagger spec, then prove they actually work.**
+**Compile undo operations from any OpenAPI spec, then prove they actually work.**
 
 ![undogen verify catching a cascading delete and a hidden side effect in a demo API](docs/demo.gif)
 
 AI agents now call real APIs: they open issues, change settings, and delete records. Most "undo for agents" tools ask you to write an inverse for each tool by hand, and nobody checks that those inverses work. An undo button that silently does the wrong thing is worse than having none.
 
-undogen does two things:
+undogen does three things:
 
 1. **Compile.** It reads an OpenAPI spec and derives the undo for every write operation. A `POST` that creates something is undone by the matching `DELETE`. A `PATCH` snapshots the old values and writes them back. Paired actions like `archive`/`unarchive` undo each other, and endpoints that can't be called back (sending email, moving money) are flagged as irreversible.
 2. **Verify.** It runs each operation, then its compiled inverse, against a test server. It diffs the state before and after. An inverse is marked *verified* only when the state is equivalent again.
+3. **Guard.** A client (TypeScript, Python, or an MCP server in front of any API) journals every write with its inverse, refuses to undo over someone else's change, and blocks what can't be undone until a human approves it.
 
 ```
 $ undogen verify openapi.yaml --base-url http://localhost:4010
@@ -26,6 +27,8 @@ $ undogen verify openapi.yaml --base-url http://localhost:4010
       GET /todos/{todoId}/comments/{commentId}
         status        200  →  404
   ✗ archiveTodo    POST   /todos/{todoId}/archive               reversible   2 difference(s) remain after undo
+      GET /todos
+        $[0].done     false  →  true
       GET /todos/{todoId}
         $.done        false  →  true
   ✓ unarchiveTodo  POST   /todos/{todoId}/unarchive             reversible   state restored exactly
@@ -43,7 +46,11 @@ Both failures are real bugs, and nothing in the spec reveals them:
 
 Reading the spec, the compiler believes both inverses are correct. Only running them shows they aren't. That's why undogen has a verifier.
 
+**Contents:** [Try it](#try-it) · [See what's undoable](#1-see-whats-undoable-in-an-api) · [Prove it](#2-prove-the-inverses-against-a-sandbox) · [Undo for agents](#3-give-agents-an-undo-button) · [MCP](#4-put-undo-in-front-of-any-api-for-any-mcp-client) · [Python](#5-python-agents) · [CI](#6-gate-pull-requests-on-it) · [How it works](#how-the-compiler-works) · [Declaring inverses](#declaring-what-cant-be-inferred) · [Real APIs](#real-world-check) · [Limits](#limits)
+
 ## Try it
+
+More in [examples/](examples): a Claude Desktop config, a Python agent session, and a CI workflow.
 
 ```bash
 git clone https://github.com/anup2k13/undogen && cd undogen
@@ -53,10 +60,19 @@ npm run demo        # starts a demo API, compiles, runs an agent session, verifi
 
 ## Use it
 
+> **undogen is not on npm or PyPI yet.** Until the first release, install it from a clone:
+>
+> ```bash
+> git clone https://github.com/anup2k13/undogen && cd undogen && npm install && npm run build
+> pip install ./python    # the Python client, if you need it
+> ```
+>
+> Then, wherever this README says `npx undogen …`, run `npx -y /path/to/undogen …` (any directory), and in MCP client configs use `"args": ["-y", "/path/to/undogen", "mcp", …]` instead of `"undogen"`. For the library, `npm install /path/to/undogen` in your project makes `import … from 'undogen'` (and `undogen/mcp`, `undogen/wrap`) work as shown.
+
 ### 1. See what's undoable in an API
 
 ```bash
-npx undogen analyze openapi.yaml
+npx undogen analyze openapi.yaml      # OpenAPI 3.x or Swagger 2.0, local file or URL; external $refs are followed
 ```
 
 ```
@@ -72,17 +88,9 @@ npx undogen analyze openapi.yaml
   sendReminder   POST   /todos/{todoId}/send-reminder   irreversible
 ```
 
-No network calls are made. Add `--json` for machine-readable plans.
+No network calls are made. Add `--json` for machine-readable plans, or `--html plans.html` for a self-contained page to browse, filter and search them (handy for reviewing a large API with its owners).
 
 ### 2. Prove the inverses against a sandbox
-
-Start by generating a fixtures file:
-
-```bash
-npx undogen init openapi.yaml --base-url https://sandbox.example.com
-```
-
-`init` writes `undogen.fixtures.json` with example bodies for every create operation, and setup steps for actions that only make sense after their counterpart (archive before unarchive). With `--base-url` it also runs the verifier against the sandbox and repairs what it finds: an operation that turns out to change nothing gets a setup step, and anything that still needs a human is listed. Then run:
 
 ```bash
 npx undogen verify openapi.yaml --base-url https://sandbox.example.com \
@@ -94,42 +102,43 @@ For each write operation, `verify`:
 
 - **creates real resources** for every path parameter, parents first;
 - **seeds child resources** (one comment per todo, and so on), so cascading deletes have something to destroy;
-- **generates request bodies that actually change state**, so a no-op can't pass as verified;
+- **generates request bodies that actually change state**, and **checks that they did**: if the operation changed nothing visible, the result is `inconclusive`, never `verified`;
 - **snapshots every readable route**, runs the operation and its inverse, snapshots again, and diffs;
+- **probes created resources directly**, so a create is tested even when the API has no list route;
 - **follows identity changes** for compensable inverses: when a deleted record is re-created under a new id, it compares by content;
-- **flags operations that changed nothing** as *inconclusive* rather than passing them, because an undo that was never exercised proves nothing;
-- **never executes** operations classified as irreversible.
+- **never executes** operations classified as irreversible;
+- **deletes everything it created** afterwards (`--keep` to inspect it).
 
-The exit code is `1` when any inverse fails, so it works as a CI gate. `--report` writes `report.json`, `report.md`, and a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge) (`badge.json`).
+The exit code is `1` when any inverse fails (`--strict`: or is inconclusive), so it works as a CI gate. `--report` writes `report.json`, `report.md`, a self-contained `report.html`, and a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge) (`badge.json`); `--junit` and `--sarif` write JUnit XML and SARIF 2.1.0 for CI test views and code scanning. Values under secret-looking keys are always masked in reports; `--redact` masks everything.
+
+On a shared sandbox, `--scoped-only` snapshots only routes scoped to the resources verify created, so other people's activity can't fail the run.
+
+`--check-conflicts` proves the runtime's safety check too: it repeats each verified operation, lets "someone else" change what it wrote (through the API's own `PATCH`/`PUT`, or by reversing an action), and requires the undo to refuse. An API whose reads don't reflect other clients' writes (a cache in front of `GET`) fails here instead of in production.
 
 > ⚠️ `verify` creates and deletes data. Point it at a sandbox, never at production.
 
-#### In CI with GitHub Actions
+Add `--restore-children` and the cascading delete above stops being a failure: before deleting a todo, undogen captures its comments, and the undo re-creates them under the re-created todo:
 
-```yaml
-- uses: anup2k13/undogen@v0.2.0
-  with:
-    spec: openapi.yaml
-    base-url: http://localhost:4010          # your sandbox / docker-compose service
-    fixtures: undogen.fixtures.json          # optional
-    headers: |
-      authorization: Bearer ${{ secrets.SANDBOX_TOKEN }}
+```
+$ undogen verify openapi.yaml --base-url http://localhost:4010 --restore-children --only deleteTodo
+  ✓ deleteTodo    DELETE /todos/{todoId}  compensable  state restored (2 resources re-created under new ids)
 ```
 
-The action writes the report into the job summary and exposes `verified` and `failed` outputs. It fails the job when an inverse stops working, so a refactor that breaks undo gets caught before your agents rely on it.
+It's opt-in because re-created children get new ids and the caller as their author.
 
 ### 3. Give agents an undo button
 
 ```ts
-import { loadSpec, UndoableClient, IrreversibleOperationError } from 'undogen';
+import { loadSpec, UndoableClient, FileJournalStore, IrreversibleOperationError } from 'undogen';
 
 const spec = await loadSpec('openapi.yaml');
-const client = new UndoableClient({
+const client = await UndoableClient.open({
   spec,
   baseUrl: 'https://api.example.com',
-  headers: { authorization: `Bearer ${process.env.TOKEN}` },
+  headers: async () => ({ authorization: `Bearer ${await getToken()}` }), // or a static object
   // Irreversible calls are blocked unless this approves them (human-in-the-loop, policy engine...)
-  allowIrreversible: async (op, plan) => askHuman(`Allow ${op.id}? ${plan.reasons[0]}`),
+  allowIrreversible: async (op, plan, input, { replayOf }) => askHuman(`Allow ${op.id}? ${plan.reasons[0]}`),
+  store: new FileJournalStore('.undogen/journal.jsonl'), // optional: survives restarts
 });
 
 await client.call('createTodo', { body: { title: 'Ship it' } });
@@ -137,122 +146,174 @@ await client.call('updateTodo', { params: { todoId: 't1' }, body: { done: true }
 
 client.journal;          // every write, its captured "before" state, and the resolved inverse request
 await client.undo();     // undo the most recent write
-await client.undoAll();  // saga-style rollback of the whole session, newest first
+await client.undoAll();  // saga-style rollback of every write in the journal, newest first
+await client.undoAll({ session: client.session }); // ...or only this process's writes, with a persisted journal
+
+const cp = await client.checkpoint();   // before a task...
+await client.undoTo(cp);                // ...roll back only what the task did
 ```
 
-Each journal entry stores the *concrete* inverse request, resolved at call time. The journal is plain JSON: you can persist it, audit it, or replay the rollback later from another process.
+Undo is careful about the world having moved on:
 
-#### Persistent journal: roll back later, from anywhere
+- **Someone else changed the data since?** Before undoing, the client re-reads what the call produced. If a field the agent wrote (or, for an action like `archive`, a field the action changed) has a different value now, the undo stops with a `ConflictError` instead of overwriting the other person's change. A toggle that changed nothing (starring an already-starred repo) is undone by doing nothing. When the API sends ETags, the undo also carries `If-Match`. `undo(entry, { force: true })` overrides.
+- **Later writes depend on it?** Undoing a create that later calls used (a todo that now has comments) raises `DependencyError`; `{ cascade: true }` undoes the dependents first.
+- **Ids changed?** When undoing a delete re-creates a resource under a new id, older journal entries follow the new id automatically.
+- **Retries are safe.** Undo requests carry an `Idempotency-Key`; rate limits (`429`, `Retry-After`), timeouts and `5xx` are retried where repeating is safe.
+- **No accidental replays.** An identical irreversible call (same operation and arguments) is refused a second time with `ReplayBlockedError`, even when irreversible calls are allowed. That protects against an agent restored from a checkpoint repeating a payment or an email. An approval function sees `replayOf` and can allow it explicitly.
 
-Pass `journalFile` and every write and undo is appended to a JSON Lines file. Another process can pick it up later, without the spec, and roll back:
-
-```ts
-const client = new UndoableClient({ spec, baseUrl, journalFile: 'agent-run.jsonl' });
-// ...agent works...
-```
+For type-checked calls, generate interfaces from the spec and wrap the client:
 
 ```bash
-npx undogen journal agent-run.jsonl                          # what happened, and how to undo each write
-npx undogen undo --journal agent-run.jsonl --base-url $API   # undo the latest write
-npx undogen undo --journal agent-run.jsonl --base-url $API --all   # roll back the whole run
+npx undogen types openapi.yaml -o src/api-types.ts
 ```
-
-The journal contains request and response bodies. Treat it like a log with sensitive data.
-
-#### Safe undo: never clobber someone else's change
-
-Undo is only safe if nobody touched the resource after the agent. Say an agent renames a ticket and a teammate then marks it done: a naive undo writes back the old snapshot and silently erases the teammate's change.
-
-undogen remembers how each resource looked right after the agent's write. Before undoing, it reads the resource again. If anything changed (timestamps and etags excepted), it refuses and tells you exactly what:
 
 ```ts
-await client.undo();
-// UndoConflictError: Refusing to undo #2 (updateTodo): /todos/t1 changed after the write
-//   ($.done: false -> true). Pass { force: true } to overwrite those changes.
+import { typed } from 'undogen';
+import type { Operations } from './api-types.js';
 
-err.diffs;                                // [{ path: '$.done', before: false, after: true, ... }]
-await client.undo(entry, { force: true }); // when you really mean it
+const api = typed<Operations>(client);
+const todo = await api.call('createTodo', { body: { title: 'Ship it' } }); // body and todo.data are typed
 ```
 
-A created resource that someone already deleted counts as undone, and nothing gets sent.
-
-### 4. Give any MCP agent an undo button
-
-`undogen mcp` serves an OpenAPI-described API as [MCP](https://modelcontextprotocol.io) tools. Every write goes through the journal, and the agent gets three extra tools:
-
-| Tool | What it does |
-|---|---|
-| `undogen_undo` | Revert the latest write (or one by `seq`). Refuses on conflict and reports what changed. |
-| `undogen_undo_all` | Roll back the whole session, newest first. |
-| `undogen_journal` | List what the agent changed and how each change can be undone. |
-
-```json
-{
-  "mcpServers": {
-    "todo-api": {
-      "command": "npx",
-      "args": ["-y", "undogen", "mcp", "./openapi.yaml",
-               "--base-url", "https://api.example.com",
-               "--header", "authorization: Bearer ${API_TOKEN}",
-               "--journal", "./agent-run.jsonl"]
-    }
-  }
-}
-```
-
-This works with any MCP client (Cursor, VS Code, Codex, and others):
-
-- **Tool descriptions say what can be undone**, so the model knows before it acts ("Reversible: Undo restores the previous values", "Compensable: re-created under a new id"…).
-- **Irreversible operations are hidden** unless you pass `--allow-irreversible`. When exposed, they carry MCP's `destructiveHint`, so clients ask the user first.
-- **Conflicts come back as tool errors**, with the exact fields someone else changed, so the agent can ask before forcing.
-- **The journal outlives the session**: `undogen undo --journal agent-run.jsonl --all` rolls back from your terminal.
-
-### 5. Add undo to any existing MCP server
-
-No OpenAPI spec? `undogen wrap` sits in front of any stdio MCP server and adds journaling and undo from the outside. It infers inverses from tool names and input schemas:
+Each entry stores the *concrete* inverse request, resolved at call time. The journal is plain JSON Lines: audit it, or undo from another process:
 
 ```bash
-npx undogen wrap --plan -- npx -y your-mcp-server     # see what undogen infers, then exit
+npx undogen journal --journal .undogen/journal.jsonl
+npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --seq 4
+npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --all
+npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --session 8d626b94
 ```
 
-```
-  list_notes    read-only    none
-  create_note   reversible   delete-created          ↺ delete_note
-  update_note   reversible   restore-snapshot        ↺ update_note
-  delete_note   compensable  recreate-from-snapshot  ↺ create_note
-  send_note     irreversible none                    "send" describes an effect that cannot be called back
-  pin_note      unknown      none                    No inverse tool could be inferred; declare one in the config
-  create_issue  compensable  soft-delete             ↺ update_issue
+`undogen journal` lists entries under one heading per session (each client or MCP server run is a session); `--session <id>` rolls back everything one agent run did and nothing else: with `--cascade`, a write another session built on refuses the undo rather than being undone too. `python -m undogen` takes the same flags.
+
+Query parameters, form and multipart bodies, header functions and a `beforeRequest` hook (for request signing) are supported.
+
+Journals hold request and response bodies, so files are created owner-only. With `journalDetail: 'minimal'` (Python: `journal_detail="minimal"`) the store keeps only what undo needs: the undo request itself (which, for an update, contains the old values it writes back), ids, and salted hashes in place of the conflict-check values.
+
+### 4. Put undo in front of any API, for any MCP client
+
+```bash
+npx undogen mcp openapi.yaml --base-url https://sandbox.example.com \
+  --header "authorization: Bearer $TOKEN" --journal .undogen/journal.jsonl
 ```
 
-To use it, point your MCP client at the wrapper instead of the server:
+This serves every operation as an MCP tool, plus `undogen_undo`, `undogen_undo_all`, `undogen_journal`, `undogen_checkpoint` (mark the start of a task, then `undogen_undo_all { to }` rolls back just that task), and `undogen_preview` (ask what undo would do *before* acting). The agent's undo tools act on its own session only: writes from earlier sessions in a `--journal` file are left for a person to undo with `undogen undo --journal`. Tool descriptions tell the agent up front what can be undone, and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) come from the compiled plans. Irreversible calls are put to the human through MCP elicitation; when the client can't ask, they're refused (`--irreversible allow|deny` changes that). Use `--only "issues/*,pulls/get"` or `--tags issues,pulls` to expose a subset of a large API, or `--compact` to expose any number of operations through three tools: `undogen_search` (ranked by what the operation does), `undogen_describe` and `undogen_call`.
+
+For Claude Desktop or any client that launches stdio servers:
 
 ```json
-{
-  "mcpServers": {
-    "notes": {
-      "command": "npx",
-      "args": ["-y", "undogen", "wrap", "--journal", "./agent-run.jsonl", "--", "npx", "-y", "your-mcp-server"]
-    }
-  }
-}
+{ "mcpServers": { "todo": { "command": "npx", "args": ["-y", "undogen", "mcp", "/path/to/openapi.yaml", "--base-url", "https://sandbox.example.com"] } } }
 ```
 
-It works much like the OpenAPI mode:
+Other frameworks get the same tools from `toolDefinitions(client, spec.operations)`: a name, a JSON Schema and an `execute` function each, ready for the Vercel AI SDK (`tool({ description, inputSchema: jsonSchema(t.inputSchema), execute: t.execute })`) or OpenAI function calling.
 
-- **Inverses are found by name.** Pairs like `create_x`/`delete_x` and `update_x`/`get_x` are matched, and `create_x` with an `update_x` whose `state` enum includes `closed` becomes a soft delete.
-- **Identity values are looked up in results.** For example, `issue_number` is found in `{ "number": 7 }`, and ids are found inside nested objects like `{ "note": { "id": … } }`.
-- **Every write result tells the agent how it will be undone**, e.g. `[undogen] journaled as #1; undogen_undo will run delete_note {"id":"n1"}`.
-- **Conflict detection** refuses to undo when the data changed after the agent's write.
-- **Irreversible and unknown tools are passed through**, but marked `⚠ CANNOT BE UNDONE` with `destructiveHint`. Pass `--hide-irreversible` to drop them entirely.
-- **A config file declares what names can't reveal:**
+### 4b. Put undo in front of an existing MCP server (experimental)
+
+Already using an MCP server (an issue tracker's, a notes app's, the filesystem one)? `undogen wrap` sits in front of it ([config example](examples/mcp/wrap_config.json)): the agent sees the same tools, every write is journaled with the call that undoes it, and the undo tools above are added.
+
+```bash
+npx undogen wrap --analyze -- npx -y @modelcontextprotocol/server-memory   # what each tool's undo would be
+```
 
 ```json
-{ "tools": { "pin_note": { "inverse": "update_note", "args": { "id": "request.id", "pinned": { "literal": false } } },
-             "publish_post": { "reversibility": "irreversible", "reason": "Readers may already have seen it" } } }
+{ "mcpServers": { "memory": { "command": "npx", "args": ["-y", "undogen", "wrap", "--journal", ".undogen/memory.jsonl", "--", "npx", "-y", "@modelcontextprotocol/server-memory"] } } }
 ```
 
-Try it with the bundled example server: `npx undogen wrap --plan -- npx tsx examples/notes-mcp/server.ts`.
+Tools don't come with routes, so plans come from names, input schemas, annotations and, where the server declares them, output schemas:
+
+| The wrapped server has | undogen plans |
+| --- | --- |
+| `create_entities` + `delete_entities {entityNames}`, output `entities[]` | delete what was created: `entityNames` ← `entities[].name` |
+| `create_issue`, no delete, `update_issue {state: open\|closed}` | close what was created (compensable) |
+| `update_issue` + `get_issue` | read before, write the old values back; refuse if someone changed them since |
+| `star_repo` / `unstar_repo`, `add_issue_labels` / `remove_issue_labels` | the counterpart, same arguments; with `get_issue`, nothing if the call changed nothing |
+| `move_file {source, destination}` | move back |
+| one tool with several actions, like GitHub's `issue_write {method: create\|update}` and `issue_read {method: get\|…}` | each action planned on its own: create closed via `issue_write {method: update, state: closed}`, update restored from `issue_read {method: get}`; an action not in the schema asks the human |
+| `delete_issue` + `get_issue` + `create_issue` | read before, re-create under a new id (compensable) |
+| `send_email`, `merge_pull_request`, other `delete_*` | irreversible: asks the human |
+| `create_or_update_file`, `edit_file` (when `read_file` can't return what it writes) | unknown: asks the human |
+
+**Safety.** Irreversible and unknown calls ask the human, as in `undogen mcp`. So does a call whose plan depends on a read that failed first (an update's or a delete's snapshot), and one with a flag like `replace_parent: true` that makes it replace what undo can't put back. A plan that rests on a guess about a result the tool doesn't declare says so; if a real call disproves it, that call is journaled as not undoable and later calls of the tool ask first. Undoing a create that later calls use (same id under the same argument name, or an id-like string anywhere) is refused unless `cascade: true` undoes those first.
+
+**Hosted servers.** Use `--url` and header auth instead of a command: `undogen wrap --url https://api.githubcopilot.com/mcp/ --header 'authorization: Bearer ${GITHUB_TOKEN}'`. undogen fills `${VAR}` in header values from its environment, so in an MCP client config the token stays in `env` rather than in `args`; non-local URLs must be https.
+
+**Prove the plans** against a sandbox before trusting them, as `undogen verify` does for APIs: `undogen wrap --verify fixtures.json -- <server>` reads a probe (a tool that shows the state), makes each call, undoes it, reads again and diffs. Irreversible and unknown tools are never called, read-only ones are checked to change nothing, and setup calls are undone at the end.
+
+```json
+{ "probe": { "tool": "list_issues", "arguments": { "repo": "acme/sandbox" } },
+  "setup": [{ "tool": "create_issue", "arguments": { "repo": "acme/sandbox", "title": "undogen verify" } }],
+  "steps": [{ "tool": "update_issue", "arguments": { "repo": "acme/sandbox", "issue_number": "${setup.0.number}", "title": "changed" } },
+            { "tool": "add_issue_labels", "arguments": { "repo": "acme/sandbox", "issue_number": "${setup.0.number}", "labels": ["p1"] } }] }
+```
+
+Outcomes: verified, compensated (a compensating undo, e.g. closed rather than deleted, leaves the expected difference), failed (exit 1), inconclusive (the probe didn't show the change), gated. On the reference memory server, `create_entities` and `create_relations` verify and its other writes are gated; filesystem gets undo for `move_file`.
+
+**Overrides** declare what can't be inferred (`--overrides tools.json`):
+
+```json
+{ "create_page": { "inverse": "archive_page", "arguments": { "page_id": "result.id" } },
+  "run_workflow": { "reversibility": "irreversible", "reason": "starts a deploy" } }
+```
+
+**Also:** undo a past run with `undogen wrap --journal <file> --undo --session <id> -- <server command>`. The wrapped server's resources and prompts pass through unchanged, with their change notifications, subscriptions and argument completion; tools it adds later are planned when it announces them; cancellation and progress reach it.
+
+**Not yet:** OAuth sign-in for hosted servers. Dependencies are found by id, so short names referenced under other argument names (a memory graph's relation `from`/`to`) aren't seen.
+
+**Cascades** (here and in the HTTP runtime): dependents are undone first, then the entry itself, so a create that the same session edited later is rolled back cleanly. Writes from other sessions anywhere in the cascade refuse it before anything is undone. If the entry's own conflict check then finds someone else's change, the dependents stay undone and the error lists them.
+
+### 5. Python agents
+
+```bash
+npx undogen compile openapi.yaml -o undogen.json   # operations + compiled plans
+pip install undogen                                # no dependencies (until released: pip install ./python from a clone)
+```
+
+```python
+from undogen import UndoableClient
+from undogen.adapters.langchain import to_langchain_tools          # pip install "undogen[langchain]"
+from undogen.adapters.openai_agents import to_openai_agents_tools  # pip install "undogen[openai-agents]"
+
+client = UndoableClient("undogen.json", "https://sandbox.example.com")
+tools = to_openai_agents_tools(client)   # irreversible tools use the SDK's needs_approval
+```
+
+The Python client implements the same conflict checks, dependency handling, id remapping and replay guard, and its journal is the same JSON Lines format, so `undogen undo` can roll back a Python agent's session. See [python/README.md](python/README.md).
+
+### 6. Gate pull requests on it
+
+```yaml
+- uses: anup2k13/undogen@main
+  with:
+    spec: openapi.yaml
+    base-url: ${{ vars.SANDBOX_URL }}
+    headers: |
+      authorization: Bearer ${{ secrets.SANDBOX_TOKEN }}
+- uses: github/codeql-action/upload-sarif@v3   # failed undos annotated on the spec
+  if: always()
+  with: { sarif_file: undogen-report/undogen.sarif }
+```
+
+The action writes the Markdown report to the job summary and exposes `verified`, `failed`, `report-dir` and `sarif-file` outputs.
+
+`verify` needs a sandbox. `diff` needs nothing but two versions of the spec, so it can run on every pull request that touches the API description and catch a change that makes writes harder to undo (a removed `DELETE`, a renamed counterpart):
+
+```yaml
+- run: git show origin/main:openapi.yaml > /tmp/base.yaml
+- run: npx undogen diff /tmp/base.yaml openapi.yaml --markdown >> "$GITHUB_STEP_SUMMARY"   # exits 1 on regressions
+```
+
+```
+$ undogen diff v1.yaml v2.yaml
+  ▼ createComment                    POST   /todos/{todoId}/comments
+      reversible (DELETE /todos/{todoId}/comments/{commentId})  →  irreversible
+      Creates a resource but the API has no DELETE /todos/{todoId}/comments/{commentId}
+  + notifyWatchers                   POST   /todos/{todoId}/notify  irreversible
+  - deleteComment                    DELETE /todos/{todoId}/comments/{commentId}
+
+  1 regressed · 0 improved · 0 inverse changed · 1 added (1 gated) · 1 removed
+```
+
+`--fail-on gated` also fails when new write operations can't be undone; `--fail-on never` only reports.
 
 ## How the compiler works
 
@@ -265,11 +326,17 @@ Try it with the bundled example server: `npx undogen wrap --plan -- npx tsx exam
 | `PUT /things/{id}` or `PUT /settings` | `restore-snapshot` | `GET` before, then `PUT` the old writable fields (or `DELETE` if the `PUT` created it) |
 | `DELETE /things/{id}` | `recreate-from-snapshot` | `GET` before, then `POST /things` with the old writable fields (*compensable*: the id changes) |
 | `POST /things/{id}/archive` and `/unarchive` | `paired-action` | the counterpart (25+ verb pairs, plus `x` / `unx`) |
-| `PUT` and `DELETE` on `/things/{id}/star` | `toggle` | the opposite method |
-| Verbs like send, notify, charge, transfer, cancel, merge, dispatch… | — | **irreversible**, blocked at runtime |
-| Verbs like render, preview, search, validate… | `no-side-effects` | nothing needed (verify proves state is unchanged) |
+| `PUT` and `DELETE` on `/things/{id}/star`, or `POST`/`DELETE` on `…/selected_users` | `toggle` | the opposite method (with the same body, if it takes one) |
+| `POST /variables` whose request carries the id (`name`) | `delete-created` | `DELETE /variables/{request.name}` |
+| One-way transitions with no counterpart (`void`, `finalize`, `capture`, `delete-request`…) | — | **irreversible**, blocked at runtime |
+| `POST /things/{id}` with no `PUT`/`PATCH` (Stripe, Twilio) | `restore-snapshot` | `GET` before, then `POST` back the keys that were sent |
+| `POST /conversations.archive` and `/conversations.unarchive` (Slack RPC) | `paired-action` | the counterpart, with the same arguments |
+| `POST /chat.postMessage` with a `/chat.delete` (RPC create) | `delete-created` | `chat.delete` with `channel` and `ts` taken from the response |
+| `DELETE /things` (the whole collection) | — | **irreversible**, blocked at runtime |
+| Verbs like send, notify, charge, transfer, cancel, merge, dispatch… in the operation name or summary (`createAndSendInvoice`) | — | **irreversible**, blocked at runtime |
+| Verbs like render, preview, search, validate, list, check… | `no-side-effects` | nothing needed (verify proves state is unchanged) |
 
-Every plan comes with a confidence score, its reasons, and caveats. When undogen can't tell, it says `unknown` rather than guessing.
+Every plan comes with a confidence score, its reasons, and caveats. When undogen can't tell, it says `unknown` rather than guessing. Paths with format suffixes (`/Calls/{Sid}.json`) are matched structurally, and fields are matched ignoring case and separators (a form field `FriendlyName` restores from JSON `friendly_name`).
 
 ### Declaring what can't be inferred
 
@@ -294,59 +361,64 @@ For specs you don't control, use an overrides file (`--overrides overrides.json`
 }
 ```
 
-Bindings take values from `params.*`, `response.*`, `before.*`, or `request.*`. Bodies can be `"before"`, `"request"`, or `{ "literal": … }`.
+Bindings take values from `params.*`, `query.*`, `response.*`, `before.*`, `request.*`, or `location` (the id at the end of the response's `Location` header). Bodies can be `"before"`, `"before-request-keys"`, `"request"`, or `{ "literal": … }`.
 
-## Real-world check: GitHub and Kubernetes
+Four commands help fill the gaps:
 
-`undogen analyze` on two of the largest public API descriptions, with no hand-written code beyond three GitHub overrides:
+- `undogen lint <spec>` is for API owners: for every operation that can't be undone for a structural reason, the concrete change that fixes it ("return the created resource's id", "add `GET /orgs/{org}/issue-fields/{id}`", "add the opposite action"). Exits 1 on errors, so it can gate API changes.
 
-| Write operations | GitHub REST (OpenAPI 3) | Kubernetes (Swagger 2.0) |
-|---|---:|---:|
-| Reversible | 299 | 388 |
-| Compensable | 46 | 92 |
-| Irreversible (gated) | 146 | 102 |
-| Unknown (declare via overrides) | 123 | 4 |
-| **Total** | **614** | **586** |
-| **Automatic undo** | **56%** | **82%** |
-| Analysis time | ~3.5 s | ~1.4 s |
+- `undogen init <spec>` writes starter `overrides.json` and `fixtures.json`: a stub with candidate inverses for each `unknown` operation, `prepare` steps for paired actions (unarchive needs an archived item), and, with `--from-report`, body templates for operations that errored. Keys starting with `_` are notes and are ignored.
+- `undogen learn <spec> --base-url … --out overrides.json` finds bindings by experiment. For creates whose response doesn't name the new id, it tries the `Location` header and id-like fields until one reads the resource back and its `DELETE` removes it. Then run `verify` with the result.
+- `undogen annotate <spec> -o annotated.yaml` writes the compiled plans back into your spec as `x-undogen` declarations and OpenAPI `links`, keeping comments and formatting, so API owners can review and ship them. `undogen arazzo <spec>` exports the same plans as [Arazzo](https://spec.openapis.org/arazzo/latest.html) workflows.
 
-Some examples:
+## Real-world check
 
-- **GitHub**
-  - `issues/create` gets a soft delete: `PATCH …/issues/{response.number}` with `{"state":"closed"}`.
-  - `issues/create-comment` follows GitHub's flat route to `DELETE …/issues/comments/{response.id}`.
-  - `actions/set-github-actions-permissions-organization` takes a snapshot first and restores it afterwards.
-  - `issues/lock` is undone by `DELETE …/lock` (a toggle).
-  - `actions/cancel-workflow-run` and `repos/create-dispatch-event` are classified irreversible.
-- **Kubernetes**
-  - `createCoreV1NamespacedPod` is undone by `DELETE …/pods/{response.metadata.name}`. The compiler finds the name inside `metadata` on its own.
-  - `patchAppsV1NamespacedDeployment` takes a snapshot and restores exactly the fields that were patched.
-  - Bulk `deleteCollection…`, `exec`, `eviction` and `binding` are gated as irreversible.
-  - Read-only access reviews are recognised as side-effect-free.
+`undogen analyze` on official API descriptions ([full table](docs/benchmarks.md), regenerate with `npx tsx scripts/benchmark.ts`):
 
-Restore and re-create bodies drop server-managed fields (`resourceVersion`, `uid`, `creationTimestamp`, …). Sending those back would make the server reject the undo as stale.
+| API | Write operations | Undo derived | Irreversible (gated) | Unknown | Time (incl. download) |
+|---|---:|---:|---:|---:|---:|
+| GitHub REST | 614 | 65% | 131 | 81 | 0.6s |
+| Kubernetes (Swagger 2.0) | 586 | 78% | 114 | 12 | 0.1s |
+| DigitalOcean (hundreds of `$ref` files) | 448 | 60% | 90 | 88 | 10–40s |
+| Stripe | 339 | 41% | 135 | 66 | 0.3s |
+| Asana | 143 | 73% | 9 | 29 | 0.8s |
+| Twilio | 94 | 68% | 18 | 12 | 0.1s |
+| Slack (Swagger 2.0, RPC) | 94 | 32% | 11 | 53 | 0.1s |
 
-When the compiler isn't sure, it stays cautious: an operation it can't classify is gated, never assumed safe. Even so, the compiled plans are hypotheses. `verify` is what turns them into facts.
+"Undo derived" is the share of write operations that get an inverse with zero hand-written code; the rest is either gated or explicitly flagged `unknown`. On GitHub, for example:
+
+- `issues/create` gets a soft delete: `PATCH …/issues/{response.number}` with `{"state":"closed"}`.
+- `issues/create-comment` follows GitHub's flat route to `DELETE …/issues/comments/{response.id}`.
+- `actions/set-github-actions-permissions-organization` takes a snapshot first and restores it afterwards.
+- `issues/lock` is undone by `DELETE …/lock` (a toggle).
+- `actions/cancel-workflow-run` and `repos/create-dispatch-event` are classified irreversible.
+
+The compiled plans are hypotheses. `verify` is what turns them into facts. Confidence scores are heuristic, not calibrated.
 
 ## Limits
 
 - Inverses are **compensations**, not distributed transactions. Webhooks that already fired, emails a server sent as a side effect, and things people saw in the meantime are outside any API's reach. undogen's job is to make that boundary explicit.
-- Verification can only see state that the API exposes through `GET` routes.
-- OpenAPI 3.x and Swagger 2.0 with local `$ref`s. External refs aren't supported yet.
+- Verification can only see state that the API exposes through `GET` routes. Lists are followed through `Link: rel="next"` pagination up to `--max-pages` (5); cursor tokens in response bodies are not followed.
+- Conflict detection covers what the undo would overwrite: the fields the call wrote, or, for paired actions and toggles, the fields (or status) the call changed, read before and after it. A paired action whose effect the API doesn't expose through a `GET` is undone unchecked.
+- `--restore-children` captures up to three levels (children, grandchildren, great-grandchildren) and only through list routes that return arrays.
 
 ## Roadmap
 
-- Undo for wrapped MCP servers from the terminal (`undogen undo` currently replays HTTP journals only)
-- Learning bindings from verification runs (turning `unknown` into `verified` automatically)
-- External `$ref`s, GraphQL mutations
+- Calibrate confidence scores from `verify` results across many APIs
+- GraphQL mutations
+- A hosted registry of reviewed `x-undogen` declarations for popular APIs
 
 ## Development
 
 ```bash
-npm test                                          # unit + end-to-end tests against the demo API
+npm test                                          # unit + end-to-end tests (CLI, MCP over stdio) against the demo API
 npm run demo                                      # full walkthrough in the terminal
-npm run build && python3 scripts/render_demo_gif.py   # regenerate docs/demo.gif from real CLI output (needs Pillow)
+pip install -e "python[test]" && pytest python    # Python client (starts the demo API itself)
+npx tsx scripts/benchmark.ts --out docs/benchmarks.md   # analyze public API descriptions
+npm run build && python3 scripts/render_demo_gif.py     # regenerate docs/demo.gif from real CLI output (needs Pillow)
 ```
+
+Requires Node.js 20 or newer. See [CONTRIBUTING.md](CONTRIBUTING.md) (including how analyzer changes are checked against real APIs with `scripts/plan-diff.ts`), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
