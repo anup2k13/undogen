@@ -4,14 +4,17 @@ Journaled, undoable API calls for Python agents. The plans come from the
 [undogen](https://github.com/anup2k13/undogen) compiler, so compile once and use them here:
 
 ```bash
-# From the repository root, in a Python virtual environment
-npm ci && npm run build
-node dist/cli.js compile openapi.yaml -o undogen.json
-python -m pip install ./python                   # core client
-python -m pip install "./python[langchain]"      # optional LangChain tools
-python -m pip install "./python[openai-agents]"  # optional Agents SDK tools
-python examples/python/agents_demo.py            # local demo with the SDK extra
+# Compile the spec once using Node.js 20+ and the npm CLI
+npm install undogen
+npx undogen compile openapi.yaml -o undogen.json
+
+# In a Python virtual environment, choose the client or an integration
+python -m pip install undogen
+python -m pip install "undogen[langchain]"
+python -m pip install "undogen[openai-agents]"
 ```
+
+For a self-contained example, try the [local SDK demo](https://github.com/anup2k13/undogen#local-openai-agents-sdk-demo).
 
 ```python
 from undogen import UndoableClient, FileJournalStore
