@@ -4,6 +4,8 @@
 
 [![CI](https://github.com/anup2k13/undogen/actions/workflows/ci.yml/badge.svg)](https://github.com/anup2k13/undogen/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/anup2k13/undogen)](https://github.com/anup2k13/undogen/releases/latest)
+[![npm version](https://img.shields.io/npm/v/undogen)](https://www.npmjs.com/package/undogen)
+[![PyPI version](https://img.shields.io/pypi/v/undogen)](https://pypi.org/project/undogen/)
 [![Node 20+](https://img.shields.io/badge/Node.js-20%2B-398348)](#try-it)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-316998)](python)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -78,6 +80,18 @@ python examples/python/agents_demo.py
 
 ## Use it
 
+Install the CLI and TypeScript library from [npm](https://www.npmjs.com/package/undogen) with Node.js 20 or later. For a Python agent, install the [PyPI client](https://pypi.org/project/undogen/) in a virtual environment and use the CLI to compile the spec once.
+
+```bash
+npm install undogen
+npx undogen --version
+npx undogen compile openapi.yaml -o undogen.json
+python -m pip install undogen  # optional Python client
+```
+
+<details>
+<summary>Install from source or GitHub release files</summary>
+
 From a clone, run `npm ci && npm run build` and use `node dist/cli.js` in place of `npx undogen` below. Run `python -m pip install ./python` for the Python client. In an MCP configuration use `"command": "node"` and `"args": ["/absolute/path/to/undogen/dist/cli.js", "mcp", …]`.
 
 You can also install the [GitHub release artifacts](https://github.com/anup2k13/undogen/releases/latest) directly. Download the files and verify them against the SHA256SUMS file first.
@@ -87,6 +101,8 @@ npm install ./undogen-0.1.0.tgz
 npx --no-install undogen --version
 python -m pip install ./undogen-0.1.0-py3-none-any.whl
 ```
+
+</details>
 
 ### 1. See what's undoable in an API
 
