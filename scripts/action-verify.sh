@@ -31,7 +31,8 @@ node "$cli" "${args[@]}"
 code=$?
 
 if [ -f "$dir/report.json" ]; then
-  read -r verified failed < <(node -e 'const r=require(require("path").resolve(process.argv[1]));console.log(r.summary.verified, r.summary.failed)' "$dir/report.json")
+  # Keep numeric outputs plain even when the CLI uses FORCE_COLOR.
+  read -r verified failed < <(node -e 'const r=require(require("path").resolve(process.argv[1]));process.stdout.write(r.summary.verified + " " + r.summary.failed + "\n")' "$dir/report.json")
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     {
       echo "verified=$verified"
