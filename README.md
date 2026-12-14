@@ -1,13 +1,18 @@
 # undogen
 
+[Project site](https://anup2k13.github.io/undogen/) · [Quickstart](#try-it) · [Agents SDK demo](#local-openai-agents-sdk-demo) · [90-day roadmap](https://github.com/anup2k13/undogen/issues/5)
+
 [![CI](https://github.com/anup2k13/undogen/actions/workflows/ci.yml/badge.svg)](https://github.com/anup2k13/undogen/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/anup2k13/undogen)](https://github.com/anup2k13/undogen/releases/latest)
+[![Node 20+](https://img.shields.io/badge/Node.js-20%2B-398348)](#try-it)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-316998)](python)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Compile undo operations from any OpenAPI spec, then prove they actually work.**
+**Check whether an AI agent can undo an API call.** Derive a rollback plan from OpenAPI, run it in a sandbox, and compare the state before and after.
+
+An agent deletes a todo, then brings it back. The todo looks right. Its comments are gone. The local demo catches that failure and a second bug in the archive operation.
 
 ![undogen verify catching a cascading delete and a hidden side effect in a demo API](docs/demo.gif)
-
-AI agents now call real APIs: they open issues, change settings, and delete records. Most "undo for agents" tools ask you to write an inverse for each tool by hand, and nobody checks that those inverses work. An undo button that silently does the wrong thing is worse than having none.
 
 undogen does three things:
 
@@ -54,20 +59,34 @@ More in [examples/](examples): a Claude Desktop config, a Python agent session, 
 
 ```bash
 git clone https://github.com/anup2k13/undogen && cd undogen
-npm install
+npm ci
 npm run demo        # starts a demo API, compiles, runs an agent session, verifies
 ```
 
+The demo runs on Node.js 20+ using an in-memory server. Expect **6 verified, 2 failed, 1 gated**. The two failures are intentional. Use disposable sandbox data for verification because it performs real writes and deletes.
+
+### Local OpenAI Agents SDK demo
+
+From the clone above, with Python 3.10+ in an activated virtual environment, run
+
+```bash
+python -m pip install "./python[openai-agents]"
+python examples/python/agents_demo.py
+```
+
+[The script](examples/python/agents_demo.py) registers tools with an SDK agent and calls the ungated tools directly, without a model or API key. It checks that sending a reminder requires approval, leaves the reminder unsent, undoes the creation, and compares the list with its initial state.
+
 ## Use it
 
-> **undogen is not on npm or PyPI yet.** Until the first release, install it from a clone:
->
-> ```bash
-> git clone https://github.com/anup2k13/undogen && cd undogen && npm install && npm run build
-> pip install ./python    # the Python client, if you need it
-> ```
->
-> Then, wherever this README says `npx undogen …`, run `npx -y /path/to/undogen …` (any directory), and in MCP client configs use `"args": ["-y", "/path/to/undogen", "mcp", …]` instead of `"undogen"`. For the library, `npm install /path/to/undogen` in your project makes `import … from 'undogen'` (and `undogen/mcp`, `undogen/wrap`) work as shown.
+From a clone, run `npm ci && npm run build` and use `node dist/cli.js` in place of `npx undogen` below. Run `python -m pip install ./python` for the Python client. In an MCP configuration use `"command": "node"` and `"args": ["/absolute/path/to/undogen/dist/cli.js", "mcp", …]`.
+
+You can also install the [GitHub release artifacts](https://github.com/anup2k13/undogen/releases/latest) directly. Download the files and verify them against the SHA256SUMS file first.
+
+```bash
+npm install ./undogen-0.1.0.tgz
+npx --no-install undogen --version
+python -m pip install ./undogen-0.1.0-py3-none-any.whl
+```
 
 ### 1. See what's undoable in an API
 
@@ -403,6 +422,8 @@ The compiled plans are hypotheses. `verify` is what turns them into facts. Confi
 - `--restore-children` captures up to three levels (children, grandchildren, great-grandchildren) and only through list routes that return arrays.
 
 ## Roadmap
+
+See the [90-day milestones](https://github.com/anup2k13/undogen/issues/5) and [first issues for contributors](https://github.com/anup2k13/undogen/labels/good%20first%20issue). Longer-term ideas include
 
 - Calibrate confidence scores from `verify` results across many APIs
 - GraphQL mutations

@@ -19,7 +19,7 @@ inputs:
     description: Overrides file (declarations for operations undogen cannot infer)
     required: false
   headers:
-    description: 'Extra request headers, one "name: value" per line. Use secrets, e.g. "authorization: Bearer ${{ secrets.SANDBOX_TOKEN }}"'
+    description: 'Extra request headers, one "name: value" per line. Pass sensitive values through secrets in the calling workflow.'
     required: false
   only:
     description: Comma-separated operationIds to verify (a trailing * matches a prefix)

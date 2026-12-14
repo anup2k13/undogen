@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 · 2026-12-14
+
+First public release. Compile undo operations from OpenAPI or Swagger, verify them against a sandbox, and journal writes through `UndoableClient`. Includes a local OpenAI Agents SDK walkthrough, a CI check for the Todo API and installable Node and Python archives.
 
 ### Wrap an existing MCP server (experimental)
 - `undogen wrap [--journal f] [--overrides f] -- <server command>` puts journaling, undo tools and approvals in front of any stdio MCP server; `--analyze` prints each tool's plan, `--undo --session|--seq|--all|--after` rolls back a past run. Plans come from tool names, input schemas, annotations and declared output schemas (array results bind as `entities[].name`); guesses are labelled, and a guess disproved by a real call makes later calls need approval. Tools with several actions selected by an argument (GitHub's `issue_write {method}`) are planned per action. Undo refuses to orphan later calls that use what a create made (`cascade` undoes them), and a paired action that changed nothing is not reversed. `--verify fixtures.json` proves each undo against a sandbox server (probe, call, undo, probe, diff). Library: `undogen/wrap` (`planTools`, `ToolSession`, `createWrapServer`, `verifyTools`).
@@ -51,10 +53,6 @@
 - JSON Patch (`application/json-patch+json`) PATCHes are undone with an inverse patch computed from the captured state; JSON Merge Patch undo removes added keys with `null`.
 - New shapes: `POST`-to-item updates (Stripe, Twilio), `.json` path suffixes (Twilio), RPC-style pairs and RPC creates undone with arguments from the response (Slack `chat.postMessage` → `chat.delete {channel, ts}`), case- and separator-insensitive field matching.
 
-### Breaking
+### Changes since development snapshots
 - Node.js 20 or newer (Node 18 is end-of-life; the test toolchain no longer supports it).
 - `JournalEntry` gained `session`, `status` and request `params`; `VerifyReport.summary` gained `inconclusive`. Running `undogen` with no command exits with code 2 (was 1), like other usage errors.
-
-## 0.1.0
-
-Initial release: compile undo operations from OpenAPI specs, verify them against a sandbox, `UndoableClient`.
