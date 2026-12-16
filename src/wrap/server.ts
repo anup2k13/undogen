@@ -121,12 +121,16 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
     call: async (name, args, opts) => (await options.upstream.callTool({ name, arguments: args }, undefined, opts)) as CallToolResult,
     plans,
     store: options.store,
-    approve: async (plan, call, { replayOf }) => {
+    approve: async (plan, call, { replayOf, inProgress }) => {
       if (mode === 'deny') return false;
-      // Exact repeats are still put to the human: an agent retrying or restored from a checkpoint would do it twice.
-      if (mode === 'allow' && !replayOf) return true;
+      // Exact repeats are still put to the human: an agent retrying, running calls in parallel or restored from a checkpoint would do it twice.
+      if (mode === 'allow' && !replayOf && !inProgress) return true;
       if (!server.getClientCapabilities()?.elicitation) return false;
-      const replay = replayOf ? ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.` : '';
+      const replay = replayOf
+        ? ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
+        : inProgress
+          ? ` An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`
+          : '';
       const res = await server.elicitInput({
         mode: 'form',
         message: `The agent wants to call ${call.tool} ${maskedJson(call.arguments)}. It is ${plan.reversibility}: ${plan.reasons[0]}.${replay} Allow it?`,
@@ -322,13 +326,17 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       let text = e.message;
       const canAsk = !!server.getClientCapabilities()?.elicitation;
       if (err instanceof ToolReplayBlockedError && mode !== 'deny' && !canAsk) {
-        text += " Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. Don't retry it; tell the user it already ran.";
+        text += err.previous
+          ? " Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. Don't retry it; tell the user it already ran."
+          : " Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. Don't retry it: wait for the first call's result.";
       } else if (err instanceof ToolRefusedError && mode === 'ask' && !canAsk) {
         text += ' This MCP client cannot ask a human for approval, so undogen refused. Start undogen wrap with --irreversible allow to permit these calls.';
       }
       const extra =
         err instanceof ToolReplayBlockedError
-          ? { replayOf: err.previous.seq }
+          ? err.previous
+            ? { replayOf: err.previous.seq }
+            : { inProgress: true }
           : err instanceof ToolConflictError
           ? { entry: err.entry.seq, conflicts: err.conflicts }
           : err instanceof ToolDependencyError

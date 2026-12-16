@@ -202,6 +202,75 @@ describe('undogen wrap', () => {
     expect(restored.state.emails).toEqual([]);
   });
 
+  /** Holds send_email on the wrapped server: `started` resolves once a call reaches it, `release()` lets them all finish. */
+  const holdSends = (state: { beforeSend?: () => Promise<void> }) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    state.beforeSend = async () => {
+      entered();
+      await released;
+    };
+    return { started, release };
+  };
+
+  it('treats an identical call that is still running as a repeat', async () => {
+    const a = { to: 'a@example.com', body: 'hi' };
+    const allowed = await setup({ irreversible: 'allow' });
+    const hold = holdSends(allowed.state);
+    const first = allowed.call('send_email', a); // e.g. timed out on the agent's side, still running upstream
+    await hold.started;
+    const retry = await allowed.call('send_email', a);
+    expect(allowed.data(retry)).toMatchObject({ error: 'ToolReplayBlockedError', inProgress: true });
+    expect(allowed.data(retry).message).toMatch(/identical irreversible call started at \S+ and hasn't finished yet.*wait for the first call's result/);
+    // A different call isn't held up by it.
+    allowed.state.beforeSend = undefined;
+    expect((await allowed.call('send_email', { to: 'b@example.com', body: 'hi' })).isError).toBeFalsy();
+    hold.release();
+    expect((await first).isError).toBeFalsy();
+    expect(allowed.state.emails.map((e) => e.to)).toEqual(['b@example.com', 'a@example.com']);
+    // Once the first call is journaled, a repeat is a replay of that entry.
+    expect(allowed.data(await allowed.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 2 });
+
+    // With a way to ask, the human is told and decides.
+    const prompts: string[] = [];
+    const asked = await setup({ irreversible: 'allow', elicit: true, prompts });
+    const held = holdSends(asked.state);
+    const one = asked.call('send_email', a);
+    await held.started;
+    const two = asked.call('send_email', a);
+    await expect.poll(() => prompts.length).toBe(1);
+    expect(prompts[0]).toMatch(/An identical call started at \S+ and hasn't finished yet; this would do it a second time\. Allow it\?$/);
+    held.release();
+    await Promise.all([one, two]);
+    expect(asked.state.emails).toHaveLength(2); // approved: sent twice, as the human chose
+  });
+
+  it('forgets a call that failed, threw or was refused, so retrying it is not a repeat', async () => {
+    const { ToolSession, ToolRefusedError } = await import('../src/wrap/session.js');
+    const contexts: unknown[] = [];
+    let outcome: 'error' | 'throw' | 'ok' = 'error';
+    const session = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      call: async () => {
+        if (outcome === 'throw') throw new Error('request timed out');
+        return outcome === 'error' ? { isError: true, content: [{ type: 'text', text: 'smtp down' }] } : { content: [{ type: 'text', text: '{"sent":true}' }] };
+      },
+      approve: async (_plan, _call, ctx) => (contexts.push(ctx), contexts.length !== 3),
+    });
+    const send = () => session.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect((await send()).result.isError).toBe(true);
+    outcome = 'throw';
+    await expect(send()).rejects.toThrow('request timed out');
+    const refused = await send().catch((e: Error) => e);
+    expect(refused).toBeInstanceOf(ToolRefusedError);
+    expect((refused as Error).name).toBe('ToolRefusedError'); // a plain refusal, not a replay
+    outcome = 'ok';
+    expect((await send()).entry).toBeDefined();
+    expect(contexts).toEqual([{}, {}, {}, {}]); // no earlier or running identical call, each time
+  });
+
   it("passes the server's errors through without journaling them", async () => {
     const { call, data } = await setup();
     // add_issue_labels doesn't depend on its pre-read, so the call reaches the server, which fails it.

@@ -3,7 +3,8 @@
 ## Unreleased
 
 ### Safety
-- **Replay guard for `undogen wrap`.** An exact repeat of an irreversible or unknown tool call (same tool and arguments, including one found in a persisted `--journal`) is no longer approved automatically by `--irreversible allow`: the human is asked again, with the earlier call named in the prompt, and a client that can't ask gets `ToolReplayBlockedError`. `undogen mcp` and `UndoableClient` already did this; `wrap` did not. Library: `approve(plan, call, { replayOf })` and `ToolEntry.fingerprint`.
+- **Replay guard for `undogen wrap`.** An exact repeat of an irreversible or unknown tool call (same tool and arguments, including one found in a persisted `--journal`) is no longer approved automatically by `--irreversible allow`: the human is asked again, with the earlier call named in the prompt, and a client that can't ask gets `ToolReplayBlockedError`. `undogen mcp` and `UndoableClient` already did this; `wrap` did not. Library: `approve(plan, call, { replayOf, inProgress })` and `ToolEntry.fingerprint`.
+- **Identical calls that overlap.** `wrap` also catches a repeat while the first call is still running or waiting for approval (an agent retrying after a timeout, or sending the same call twice in parallel), which a journal-only check misses. A call that failed, threw or was refused leaves nothing behind, so retrying it is not treated as a repeat.
 
 ## 0.1.0 · 2026-12-14
 

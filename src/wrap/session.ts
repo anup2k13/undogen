@@ -64,6 +64,11 @@ export interface ToolSessionOptions {
 export interface ToolApprovalContext {
   /** Set when an identical irreversible or unknown call already ran in this journal. */
   replayOf?: ToolEntry;
+  /**
+   * Set when an identical irreversible or unknown call is still running (or waiting for approval) in this session,
+   * e.g. an agent retrying after a timeout or sending the same call twice in parallel. `at`: when it started.
+   */
+  inProgress?: { at: string };
 }
 
 export class ToolRefusedError extends Error {
@@ -73,11 +78,15 @@ export class ToolRefusedError extends Error {
   }
 }
 
-/** A refused irreversible or unknown call identical to one already made (as ReplayBlockedError for HTTP). */
+/**
+ * A refused irreversible or unknown call identical to one already made (as ReplayBlockedError for HTTP):
+ * `previous` when that call is in the journal, `inProgress` when it hasn't finished yet.
+ */
 export class ToolReplayBlockedError extends ToolRefusedError {
-  constructor(plan: ToolPlan, readonly previous: ToolEntry) {
+  constructor(plan: ToolPlan, readonly previous?: ToolEntry, readonly inProgress?: { at: string }) {
     super(plan);
-    this.message = `Refusing to repeat ${plan.tool}: an identical ${plan.reversibility} call already ran as #${previous.seq} at ${previous.at}, and repeating it was not approved.`;
+    const earlier = previous ? `already ran as #${previous.seq} at ${previous.at}` : `started at ${inProgress?.at} and hasn't finished yet`;
+    this.message = `Refusing to repeat ${plan.tool}: an identical ${plan.reversibility} call ${earlier}, and repeating it was not approved.`;
     this.name = 'ToolReplayBlockedError';
   }
 }
@@ -157,6 +166,8 @@ export class ToolSession {
   }
   private readonly store: JournalStore<ToolEntry>;
   private seq = 0;
+  /** Irreversible and unknown calls not finished yet (awaiting approval or running), by fingerprint. */
+  private readonly inFlight = new Map<string, Array<{ at: string }>>();
 
   private constructor(private readonly options: ToolSessionOptions) {
     this.session = options.session ?? randomUUID().slice(0, 8);
@@ -221,14 +232,36 @@ export class ToolSession {
         plan = { ...plan, reversibility: 'unknown', reasons: [`${plan.snapshot.tool} could not read the current state first (${failure}), so this call could not be undone`, ...plan.reasons] };
       }
     }
-    let fingerprint: string | undefined;
-    if (plan.reversibility === 'irreversible' || plan.reversibility === 'unknown') {
-      fingerprint = fingerprintOf(tool, args);
-      const replayOf = this.journal.find((e) => e.fingerprint === fingerprint);
-      if (!(await this.options.approve?.(plan, { tool, arguments: args }, { replayOf }))) {
-        throw replayOf ? new ToolReplayBlockedError(plan, replayOf) : new ToolRefusedError(plan);
+    if (plan.reversibility !== 'irreversible' && plan.reversibility !== 'unknown') return this.run(tool, args, plan, before, undefined, options);
+
+    const fingerprint = fingerprintOf(tool, args);
+    const replayOf = this.journal.find((e) => e.fingerprint === fingerprint);
+    const inProgress = this.inFlight.get(fingerprint)?.[0];
+    // Registered before approval, so two identical calls waiting on the human see each other.
+    const mark = { at: new Date().toISOString() };
+    this.inFlight.set(fingerprint, [...(this.inFlight.get(fingerprint) ?? []), mark]);
+    try {
+      if (!(await this.options.approve?.(plan, { tool, arguments: args }, { replayOf, ...(inProgress ? { inProgress: { at: inProgress.at } } : {}) }))) {
+        throw replayOf || inProgress ? new ToolReplayBlockedError(plan, replayOf, inProgress) : new ToolRefusedError(plan);
       }
+      return await this.run(tool, args, plan, before, fingerprint, options);
+    } finally {
+      // By now a call that happened is in the journal; one that failed or was refused left nothing to repeat.
+      const rest = this.inFlight.get(fingerprint)!.filter((m) => m !== mark);
+      if (rest.length) this.inFlight.set(fingerprint, rest);
+      else this.inFlight.delete(fingerprint);
     }
+  }
+
+  /** Make an approved call and journal it. */
+  private async run(
+    tool: string,
+    args: Record<string, unknown>,
+    plan: ToolPlan,
+    before: unknown,
+    fingerprint: string | undefined,
+    options?: RequestOptions,
+  ): Promise<{ result: CallToolResult; entry?: ToolEntry }> {
     const result = await this.options.call(tool, args, options);
     if (result.isError) return { result }; // nothing happened: nothing to undo
 
