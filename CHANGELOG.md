@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Safety
+- **Replay guard for `undogen wrap`.** An exact repeat of an irreversible or unknown tool call (same tool and arguments, including one found in a persisted `--journal`) is no longer approved automatically by `--irreversible allow`: the human is asked again, with the earlier call named in the prompt, and a client that can't ask gets `ToolReplayBlockedError`. `undogen mcp` and `UndoableClient` already did this; `wrap` did not. Library: `approve(plan, call, { replayOf })` and `ToolEntry.fingerprint`.
+
 ## 0.1.0 · 2026-12-14
 
 First public release. Compile undo operations from OpenAPI or Swagger, verify them against a sandbox, and journal writes through `UndoableClient`. Includes a local OpenAI Agents SDK walkthrough, a CI check for the Todo API and installable Node and Python archives.

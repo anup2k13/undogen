@@ -159,6 +159,49 @@ describe('undogen wrap', () => {
     expect((out.content.at(-1) as { text: string }).text).toBe('undogen: journaled as #1; it cannot be undone (no inverse).');
   });
 
+  it('asks again before repeating an identical irreversible call, even with --irreversible allow', async () => {
+    // Without a way to ask, an exact repeat is refused, and the agent is told not to retry.
+    const allowed = await setup({ irreversible: 'allow' });
+    await allowed.call('send_email', { to: 'a@example.com', body: 'hi' });
+    const again = await allowed.call('send_email', { body: 'hi', to: 'a@example.com' }); // same call, keys reordered
+    expect(again.isError).toBe(true);
+    expect(allowed.data(again)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(allowed.data(again).message).toMatch(/identical irreversible call already ran as #1 .*Don't retry it/);
+    expect(allowed.data(again).message).not.toMatch(/--irreversible allow/);
+    expect(allowed.state.emails).toHaveLength(1);
+    // Different arguments are a different call.
+    expect((await allowed.call('send_email', { to: 'b@example.com', body: 'hi' })).isError).toBeFalsy();
+    expect(allowed.state.emails).toHaveLength(2);
+    expect(allowed.session.journal.map((e) => e.fingerprint)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/), expect.stringMatching(/^[0-9a-f]{32}$/)]);
+
+    // With a way to ask, the human is told it would happen again, and decides.
+    const prompts: string[] = [];
+    const asked = await setup({ irreversible: 'allow', elicit: true, prompts });
+    await asked.call('create_or_update_file', { repo: 'r', path: 'a', content: 'x' });
+    expect(prompts).toEqual([]);
+    await asked.call('create_or_update_file', { repo: 'r', path: 'a', content: 'x' });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatch(/It is unknown: .*\. An identical call already ran as #1 at \S+; this would do it again\. Allow it\?$/);
+    expect(asked.session.journal).toHaveLength(2);
+
+    const declined = await setup({ elicit: false });
+    // A human who declines the repeat gets the replay error, not a plain refusal.
+    declined.session.journal.push({ ...allowed.session.journal[0]!, session: 'earlier' });
+    const r = await declined.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect(declined.data(r).error).toBe('ToolReplayBlockedError');
+    expect(declined.state.emails).toEqual([]);
+  });
+
+  it('recognises a replay across restarts with a persisted journal', async () => {
+    const journal = join(dir, 'wrap-replay.jsonl');
+    const first = await setup({ irreversible: 'allow', journal });
+    await first.call('send_email', { to: 'a@example.com', body: 'hi' });
+    const restored = await setup({ irreversible: 'allow', journal });
+    const r = await restored.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect(restored.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(restored.state.emails).toEqual([]);
+  });
+
   it("passes the server's errors through without journaling them", async () => {
     const { call, data } = await setup();
     // add_issue_labels doesn't depend on its pre-read, so the call reaches the server, which fails it.

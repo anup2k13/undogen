@@ -2,7 +2,7 @@
  * Journal and undo for calls to another MCP server's tools (experimental).
  * The counterpart of UndoableClient for tools instead of HTTP operations.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { getPath, MemoryJournalStore, stableStringify, type JournalStore } from '../runtime.js';
@@ -40,6 +40,8 @@ export interface ToolEntry {
   scope?: Record<string, unknown>;
   /** Read before undoing; `expected` holds what the call left, as the server reported it right after. */
   check?: ToolCall & { expected: Record<string, unknown> };
+  /** Fingerprint of an irreversible or unknown call (tool and arguments), used to catch accidental replays. */
+  fingerprint?: string;
   status: 'active' | 'undone' | 'failed' | 'conflict';
   undoError?: string;
   undoWarnings?: string[];
@@ -50,16 +52,33 @@ export interface ToolSessionOptions {
   plans: ToolPlan[];
   store?: JournalStore<ToolEntry>;
   session?: string;
-  /** Approve an irreversible or unknown call; refused when missing or false. */
-  approve?: (plan: ToolPlan, call: ToolCall) => Promise<boolean>;
+  /**
+   * Approve an irreversible or unknown call; refused when missing or false. `replayOf` is set when an identical
+   * call (same tool and arguments) already ran in this journal, e.g. an agent retrying or restored from a checkpoint.
+   */
+  approve?: (plan: ToolPlan, call: ToolCall, context: ToolApprovalContext) => Promise<boolean>;
   /** Read and compare before undoing (default true). */
   checkConflicts?: boolean;
+}
+
+export interface ToolApprovalContext {
+  /** Set when an identical irreversible or unknown call already ran in this journal. */
+  replayOf?: ToolEntry;
 }
 
 export class ToolRefusedError extends Error {
   constructor(readonly plan: ToolPlan) {
     super(`Refusing to call ${plan.tool}: it is ${plan.reversibility} (${plan.reasons.join('; ')}) and was not approved.`);
     this.name = 'ToolRefusedError';
+  }
+}
+
+/** A refused irreversible or unknown call identical to one already made (as ReplayBlockedError for HTTP). */
+export class ToolReplayBlockedError extends ToolRefusedError {
+  constructor(plan: ToolPlan, readonly previous: ToolEntry) {
+    super(plan);
+    this.message = `Refusing to repeat ${plan.tool}: an identical ${plan.reversibility} call already ran as #${previous.seq} at ${previous.at}, and repeating it was not approved.`;
+    this.name = 'ToolReplayBlockedError';
   }
 }
 
@@ -202,8 +221,13 @@ export class ToolSession {
         plan = { ...plan, reversibility: 'unknown', reasons: [`${plan.snapshot.tool} could not read the current state first (${failure}), so this call could not be undone`, ...plan.reasons] };
       }
     }
+    let fingerprint: string | undefined;
     if (plan.reversibility === 'irreversible' || plan.reversibility === 'unknown') {
-      if (!(await this.options.approve?.(plan, { tool, arguments: args }))) throw new ToolRefusedError(plan);
+      fingerprint = fingerprintOf(tool, args);
+      const replayOf = this.journal.find((e) => e.fingerprint === fingerprint);
+      if (!(await this.options.approve?.(plan, { tool, arguments: args }, { replayOf }))) {
+        throw replayOf ? new ToolReplayBlockedError(plan, replayOf) : new ToolRefusedError(plan);
+      }
     }
     const result = await this.options.call(tool, args, options);
     if (result.isError) return { result }; // nothing happened: nothing to undo
@@ -220,6 +244,7 @@ export class ToolSession {
       strategy: plan.strategy,
       result: data,
       ...(before !== undefined ? { before } : {}),
+      ...(fingerprint ? { fingerprint } : {}),
       status: 'active',
     };
     try {
@@ -413,6 +438,11 @@ export class ToolSession {
   checkpoint(): number {
     return this.seq;
   }
+}
+
+/** Same tool, same arguments (key order ignored): what makes a call a replay of an earlier one. */
+function fingerprintOf(tool: string, args: Record<string, unknown>): string {
+  return createHash('sha256').update(stableStringify({ tool, arguments: args })).digest('hex').slice(0, 32);
 }
 
 function describeNoInverse(entry: ToolEntry): string {
