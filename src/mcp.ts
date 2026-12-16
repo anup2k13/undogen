@@ -82,6 +82,8 @@ export async function createMcpServer(options: McpServerOptions): Promise<{ serv
     const replay = ctx.replayOf
       ? ctx.replayOf.outcome === 'unknown'
         ? ` An identical call (#${ctx.replayOf.seq} at ${ctx.replayOf.at}) didn't finish and may already have happened; this could do it again.`
+        : ctx.replayOf.outcome === 'pending'
+          ? ` An identical call (#${ctx.replayOf.seq}, started at ${ctx.replayOf.at}) has no result recorded yet: it may still be running, or its process stopped; this could do it again.`
         : ` An identical call already ran as #${ctx.replayOf.seq} at ${ctx.replayOf.at}; this would do it again.`
       : ctx.inProgress
         ? ` An identical call started at ${ctx.inProgress.at} and hasn't finished yet; this would do it a second time.`
@@ -120,7 +122,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<{ serv
         const next =
           err instanceof ReplayInProgressError
             ? "Don't retry it: wait for the first call's result."
-            : err.previous.outcome === 'unknown'
+            : err.previous.outcome === 'unknown' || err.previous.outcome === 'pending'
               ? "Don't retry it; tell the user the first call didn't finish and may already have happened."
               : "Don't retry it; tell the user it already ran.";
         text += ` Repeating an irreversible call always needs a human's approval, and this MCP client cannot ask for it. ${next}`;

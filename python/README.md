@@ -49,6 +49,7 @@ Replays and journals work as in the TypeScript client:
 
 - A repeat of an irreversible call that is still running (another thread, or a retry after a timeout) raises `ReplayInProgressError`. An `allow_irreversible` function that takes an `in_progress` keyword argument is asked instead; one that doesn't can't be told, so the repeat is refused rather than run twice.
 - An irreversible request that doesn't finish raises `RequestCutOffError` and is journaled with `outcome: "unknown"`: it may have happened, so a retry counts as a replay, even after a restart. A `502`/`504` from a gateway is journaled the same way, and the response returned as usual.
-- One live session per journal file: the first write claims `<journal>.lock` (shared with the TypeScript runtime), released at exit or with `store.release()`. A second writer gets `JournalInUseError`; reading and undoing from another process still work.
+- An irreversible call is journaled as `outcome: "pending"` before it is sent, so if the process dies mid-call, the next run treats a repeat as a replay.
+- Several processes, Python or TypeScript, can write to one journal at once: each write holds `<journal>.lock` for a moment (`FileJournalStore(path, lock_timeout=10.0)`) and numbers its entry after everyone else's. Two processes making the same irreversible call at once: one makes it, the other gets `ReplayBlockedError`. Threads writing through one client are fine too.
 
 Bodies can be JSON, form-encoded or multipart (pass files as `(filename, bytes, content_type)` tuples).

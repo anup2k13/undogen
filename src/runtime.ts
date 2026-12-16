@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
-import { appendFile, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, resolve as absolutePath } from 'node:path';
 import { analyze } from './analyze.js';
 import type { ApiSpec, BodyTemplate, ChildPlan, HttpMethod, InversePlan, Operation, RequestTemplate, ValueRef } from './types.js';
 
@@ -88,8 +88,13 @@ export interface JournalEntry {
   identity?: { param: string; responseKey: string };
   /** Fingerprint of irreversible calls, used to refuse accidental replays. */
   fingerprint?: string;
-  /** 'unknown': the request didn't finish (timed out, connection lost, 502/504 from a gateway), so it may or may not have happened. */
-  outcome?: 'unknown';
+  /**
+   * Set for irreversible and unknown calls whose result isn't the normal one:
+   * - 'pending': started (written before it was sent), no result recorded yet: still running, or its process stopped
+   * - 'unknown': sent, but didn't finish (timed out, connection lost, 502/504 from a gateway): it may or may not have happened
+   * - 'void': never happened (refused, failed before it was sent, or the API said no); dropped when the journal is read
+   */
+  outcome?: 'pending' | 'unknown' | 'void';
   status: EntryStatus;
   /** Same as status === 'undone'; kept for compatibility. */
   undone: boolean;
@@ -115,7 +120,12 @@ export class IrreversibleOperationError extends Error {
 export class ReplayBlockedError extends IrreversibleOperationError {
   constructor(operationId: string, plan: InversePlan, public readonly previous: JournalEntry) {
     super(operationId, plan);
-    const earlier = previous.outcome === 'unknown' ? `may already have run (#${previous.seq} at ${previous.at} didn't finish)` : `already ran as #${previous.seq} at ${previous.at}`;
+    const earlier =
+      previous.outcome === 'unknown'
+        ? `may already have run (#${previous.seq} at ${previous.at} didn't finish)`
+        : previous.outcome === 'pending'
+          ? `was started as #${previous.seq} at ${previous.at} with no result recorded yet (still running, or its process stopped)`
+          : `already ran as #${previous.seq} at ${previous.at}`;
     this.message =
       `Refusing to repeat ${operationId}: an identical irreversible call ${earlier}. ` +
       'Approve it explicitly with an allowIrreversible function (it receives { replayOf }) or set allowReplays.';
@@ -201,33 +211,33 @@ export interface JournalStore<E extends { seq: number } = JournalEntry> {
   /** Called after every change to an entry; the latest save of a seq wins. */
   save(entry: E): Promise<void>;
   /**
-   * Called before a session makes its first new entry. A store that two live sessions can't share (their sequence
-   * numbers would collide, and neither would see the other's calls) throws JournalInUseError here.
+   * For a store several processes write to at once: run `fn` with no other writer in between. `fn` gets the entries
+   * other writers saved since this store last read (all versions, including voided ones), and `append` to save in the
+   * same turn. New sequence numbers and replay checks go through it, so they see every writer's entries.
+   * Without it, one process writes to the store at a time.
    */
-  claim?(session: string): Promise<void>;
+  update?<T>(fn: (newer: E[], append: (entry: E) => Promise<void>) => Promise<T>): Promise<T>;
 }
 
-/** Who holds a journal file: written to `<journal>.lock` by the TypeScript and Python runtimes alike. */
+/** Who holds a journal's lock: written to `<journal>.lock` by the TypeScript and Python runtimes alike. */
 export interface JournalLock {
   pid: number;
   host: string;
-  session: string;
   at: string;
 }
 
-/** Another live session is writing to the same journal file. */
-export class JournalInUseError extends Error {
-  constructor(readonly path: string, readonly holder: JournalLock) {
+/** A journal file stayed locked longer than the store waits (another writer hung, or a lock left on another host). */
+export class JournalLockedError extends Error {
+  constructor(readonly path: string, readonly holder: JournalLock | undefined, waitedMs: number) {
     super(
-      `The journal ${path} is in use by session ${holder.session} (process ${holder.pid} on ${holder.host}, since ${holder.at}). ` +
-        'Two sessions writing to one journal would overwrite each other\'s entries and miss each other\'s calls: give each agent its own journal, or stop the other one first. ' +
-        `If no process is using it any more, delete ${path}.lock. (Undoing from another process, as \`undogen undo\` does, doesn't need the journal to be free.)`,
+      `The journal ${path} has been locked ${holder ? `by process ${holder.pid} on ${holder.host} (since ${holder.at}) ` : ''}for over ${waitedMs}ms. ` +
+        `Writers hold it only for a moment, so it is probably left over: if no process is writing to the journal, delete ${path}.lock.`,
     );
-    this.name = 'JournalInUseError';
+    this.name = 'JournalLockedError';
   }
 }
 
-/** Lock files this process holds, removed when it exits. */
+/** Journal lock files this process holds right now (removed if it exits mid-write). */
 const heldLocks = new Map<string, string>();
 let exitHookInstalled = false;
 function releaseHeldLocks() {
@@ -240,6 +250,8 @@ function releaseHeldLocks() {
   }
   heldLocks.clear();
 }
+/** One writer at a time per journal file within this process (the lock file covers other processes). */
+const fileQueues = new Map<string, Promise<void>>();
 
 function isAlive(pid: number): boolean {
   try {
@@ -250,36 +262,127 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/** Latest version of each entry, in seq order; `void` entries are calls that never happened. */
+export function liveEntries<E extends { seq: number }>(versions: E[]): E[] {
+  const bySeq = new Map<number, E>();
+  for (const e of versions) bySeq.set(e.seq, e);
+  return [...bySeq.values()].filter((e) => (e as { outcome?: string }).outcome !== 'void').sort((a, b) => a.seq - b.seq);
+}
+
 /** Keeps the journal in memory only (the default). */
 export class MemoryJournalStore<E extends { seq: number } = JournalEntry> implements JournalStore<E> {
   private readonly entries = new Map<number, E>();
   async load() {
-    return [...this.entries.values()].map(clone);
+    return liveEntries([...this.entries.values()]).map(clone);
   }
   async save(entry: E) {
     this.entries.set(entry.seq, clone(entry));
   }
 }
 
-/** An append-only JSON Lines file. Survives restarts; another process can resume and undo from it. */
+/**
+ * An append-only JSON Lines file. Survives restarts; several processes (TypeScript or Python) can write to it at
+ * once: every write holds `<journal>.lock` for a moment, and new entries are numbered after everyone else's.
+ */
 export class FileJournalStore<E extends { seq: number } = JournalEntry> implements JournalStore<E> {
-  /** The lock file content this store wrote, while it holds the journal. */
-  private held?: string;
-  constructor(readonly path: string) {}
+  /** How far this store has read the file, and which file that was (compaction replaces it). */
+  private offset = 0;
+  private inode?: number;
+  private readonly lockTimeoutMs: number;
+
+  constructor(readonly path: string, options: { lockTimeoutMs?: number } = {}) {
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 10_000;
+  }
 
   get lockPath(): string {
     return `${this.path}.lock`;
   }
 
-  /**
-   * Hold the journal for one session until `release()` or the process exits, so a second live session can't write
-   * to it too (JournalInUseError). A lock left by a process that is no longer running on this host is taken over.
-   */
-  async claim(session: string): Promise<void> {
-    if (this.held !== undefined) return;
-    await mkdir(dirname(this.path), { recursive: true });
-    const mine = JSON.stringify({ pid: process.pid, host: hostname(), session, at: new Date().toISOString() } satisfies JournalLock);
-    for (let attempt = 0; ; attempt++) {
+  async load(): Promise<E[]> {
+    const { entries } = await this.read(0);
+    return liveEntries(entries);
+  }
+
+  async save(entry: E) {
+    await this.exclusive(() => this.append(entry));
+  }
+
+  async update<T>(fn: (newer: E[], append: (entry: E) => Promise<void>) => Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      const { entries } = await this.read(this.offset);
+      return fn(entries, (e) => this.append(e));
+    });
+  }
+
+  /** Complete lines from `from` on (from the start if the file was replaced), moving the read position past them. */
+  private async read(from: number): Promise<{ entries: E[] }> {
+    let fh;
+    try {
+      fh = await open(this.path, 'r');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.offset = 0;
+        this.inode = undefined;
+        return { entries: [] };
+      }
+      throw err;
+    }
+    try {
+      const st = await fh.stat();
+      if (st.ino !== this.inode || st.size < from) from = 0; // compacted (or replaced) since: read it all again
+      const buf = Buffer.alloc(Math.max(0, st.size - from));
+      if (buf.length) await fh.read(buf, 0, buf.length, from);
+      // Only whole lines: a line without its newline is still being written (or was cut off by a crash).
+      const end = buf.lastIndexOf(0x0a) + 1;
+      const entries: E[] = [];
+      for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
+        if (line.trim()) entries.push(JSON.parse(line) as E);
+      }
+      this.offset = from + end;
+      this.inode = st.ino;
+      return { entries };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private async append(entry: E) {
+    // Entries hold request and response bodies: keep the file readable by its owner only.
+    await appendFile(this.path, JSON.stringify(entry) + '\n', { mode: 0o600 });
+  }
+
+  /** Run `fn` as the journal's only writer: first in this process, then across processes through the lock file. */
+  private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const key = absolutePath(this.path);
+    const before = fileQueues.get(key) ?? Promise.resolve();
+    let done!: () => void;
+    const turn = new Promise<void>((r) => (done = r));
+    const queued = before.then(() => turn);
+    fileQueues.set(key, queued);
+    await before;
+    try {
+      await mkdir(dirname(this.path), { recursive: true });
+      const mine = await this.lock();
+      try {
+        return await fn();
+      } finally {
+        heldLocks.delete(this.lockPath);
+        try {
+          if ((await readFile(this.lockPath, 'utf8')) === mine) await unlink(this.lockPath);
+        } catch {
+          /* already gone */
+        }
+      }
+    } finally {
+      done();
+      if (fileQueues.get(key) === queued) fileQueues.delete(key);
+    }
+  }
+
+  private async lock(): Promise<string> {
+    const mine = JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() } satisfies JournalLock);
+    const started = Date.now();
+    for (let wait = 2; ; wait = Math.min(wait * 2, 50)) {
       try {
         const fh = await open(this.lockPath, 'wx', 0o600);
         try {
@@ -287,87 +390,70 @@ export class FileJournalStore<E extends { seq: number } = JournalEntry> implemen
         } finally {
           await fh.close();
         }
-        break;
+        heldLocks.set(this.lockPath, mine);
+        if (!exitHookInstalled) {
+          exitHookInstalled = true;
+          process.once('exit', releaseHeldLocks);
+        }
+        return mine;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        let holder: JournalLock | undefined;
-        try {
-          holder = JSON.parse(await readFile(this.lockPath, 'utf8')) as JournalLock;
-        } catch {
-          /* being written right now, or unreadable: treat as held */
-        }
-        const stale = holder && holder.host === hostname() && holder.pid !== process.pid && !isAlive(holder.pid);
-        if (stale && attempt < 3) {
-          await unlink(this.lockPath).catch(() => undefined);
-          continue;
-        }
-        if (!holder && attempt < 3) {
-          await new Promise((r) => setTimeout(r, 20));
-          continue;
-        }
-        throw new JournalInUseError(this.path, holder ?? { pid: 0, host: 'unknown', session: 'unknown', at: 'unknown' });
       }
+      let raw = '';
+      let holder: JournalLock | undefined;
+      let ageMs = 0;
+      try {
+        raw = await readFile(this.lockPath, 'utf8');
+        ageMs = Date.now() - (await stat(this.lockPath)).mtimeMs;
+        holder = JSON.parse(raw) as JournalLock;
+      } catch {
+        /* gone, or still being written */
+      }
+      // Left behind: by a process no longer running on this host, by this process (nothing here holds it: the queue
+      // above lets one write through at a time), or half-written by a process that died creating it.
+      const stale = holder
+        ? holder.host === hostname() && (holder.pid === process.pid || !isAlive(holder.pid))
+        : raw !== '' || ageMs > 1000;
+      if (stale && (await takeOver(this.lockPath, raw))) continue;
+      if (Date.now() - started > this.lockTimeoutMs) throw new JournalLockedError(this.path, holder, this.lockTimeoutMs);
+      await new Promise((r) => setTimeout(r, wait));
     }
-    this.held = mine;
-    heldLocks.set(this.lockPath, mine);
-    if (!exitHookInstalled) {
-      exitHookInstalled = true;
-      process.once('exit', releaseHeldLocks);
-    }
-  }
-
-  /** Let another session write to the journal (it is also released when the process exits). */
-  async release(): Promise<void> {
-    if (this.held === undefined) return;
-    try {
-      if ((await readFile(this.lockPath, 'utf8')) === this.held) await unlink(this.lockPath);
-    } catch {
-      /* already gone */
-    }
-    heldLocks.delete(this.lockPath);
-    this.held = undefined;
-  }
-  async load(): Promise<E[]> {
-    let text: string;
-    try {
-      text = await readFile(this.path, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw err;
-    }
-    const bySeq = new Map<number, E>();
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      const e = JSON.parse(line) as E;
-      bySeq.set(e.seq, e);
-    }
-    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-  }
-  async save(entry: E) {
-    await mkdir(dirname(this.path), { recursive: true });
-    // Entries hold request and response bodies: keep the file readable by its owner only.
-    await appendFile(this.path, JSON.stringify(entry) + '\n', { mode: 0o600 });
   }
 
   /**
-   * Rewrite the file with only the latest version of each entry (every save appends one).
-   * Atomic: written to a temporary file, then renamed over the journal. Don't run it while
-   * another process is appending to the same journal.
+   * Rewrite the file with only the latest version of each entry (every save appends one), dropping calls that never
+   * happened. Atomic (a temporary file renamed over the journal) and safe while others write: it holds the lock, and
+   * other stores notice the new file and read it again.
    */
   async compact(): Promise<{ before: number; after: number }> {
-    let before = 0;
-    try {
-      before = (await readFile(this.path, 'utf8')).split('\n').filter((l) => l.trim()).length;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { before: 0, after: 0 };
-      throw err;
-    }
-    const entries = await this.load();
-    const tmp = `${this.path}.${process.pid}.tmp`;
-    await writeFile(tmp, entries.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
-    await rename(tmp, this.path);
-    return { before, after: entries.length };
+    return this.exclusive(async () => {
+      const { entries: versions } = await this.read(0);
+      if (!versions.length && this.inode === undefined) return { before: 0, after: 0 };
+      const entries = liveEntries(versions);
+      const tmp = `${this.path}.${process.pid}.tmp`;
+      await writeFile(tmp, entries.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
+      await rename(tmp, this.path);
+      await this.read(0);
+      return { before: versions.length, after: entries.length };
+    });
   }
+}
+
+/** Move a stale lock file aside and remove it, unless someone replaced it with a live one meanwhile. */
+async function takeOver(lockPath: string, staleContent: string): Promise<boolean> {
+  const aside = `${lockPath}.${process.pid}.${randomUUID().slice(0, 8)}`;
+  try {
+    await rename(lockPath, aside);
+  } catch {
+    return true; // already gone: try again
+  }
+  const moved = await readFile(aside, 'utf8').catch(() => '');
+  if (moved !== staleContent && moved !== '') {
+    // Not the stale one any more: put it back if the place is still free.
+    await link(aside, lockPath).catch(() => undefined);
+  }
+  await unlink(aside).catch(() => undefined);
+  return true;
 }
 
 export interface OutgoingRequest {
@@ -478,12 +564,12 @@ export class UndoableClient {
    */
   ready(): Promise<void> {
     this.loading ??= (async () => {
-      const entries = (await this.store?.load()) ?? [];
+      const entries = liveEntries((await this.store?.load()) ?? []);
       if (entries.some((e) => (e as { kind?: string }).kind === 'tool')) throw new Error('This journal was written by `undogen wrap` (tool calls, not HTTP requests); undo it with `undogen wrap --journal <file> --undo ... -- <server command>`');
       const known = new Set(this.journal.map((e) => e.seq));
       for (const entry of entries) {
         if (known.has(entry.seq)) continue;
-        this.journal.push(entry);
+        this.insert(entry);
         this.seq = Math.max(this.seq, entry.seq);
         for (const [param, map] of Object.entries(entry.idMap ?? {})) {
           for (const [oldId, newId] of Object.entries(map)) this.rememberId(param, oldId, newId);
@@ -515,18 +601,25 @@ export class UndoableClient {
 
     const plan = this.plans.get(operationId);
     if (!plan) throw new Error(`No undo plan for ${operationId}`);
-    // Before anything is written (or a human asked): refuses if another live session writes to the same journal.
-    await this.store?.claim?.(this.session);
 
     if (plan.reversibility !== 'irreversible' && plan.reversibility !== 'unknown') return this.perform(op, plan, input);
 
     const fingerprint = fingerprintOf(operationId, input);
-    const replayOf = this.journal.find((e) => e.fingerprint === fingerprint);
     const inProgress = this.inFlight.get(fingerprint)?.[0];
     // Registered before approval, so two identical calls waiting on a human see each other.
     const mark = { at: new Date().toISOString() };
     this.inFlight.set(fingerprint, [...(this.inFlight.get(fingerprint) ?? []), mark]);
+    const slot: WriteAhead = { seq: 0, settled: false, sent: false };
     try {
+      // Look for an earlier identical call and journal this one as pending in the same turn, before asking anyone:
+      // another process making the same call at the same moment then sees it, and a crash mid-call leaves a trace.
+      const replayOf = await this.exclusive(async (append) => {
+        const earlier = this.journal.find((e) => e.fingerprint === fingerprint);
+        slot.seq = ++this.seq;
+        slot.pending = this.unfinishedEntry(op, plan, input, fingerprint, slot.seq, 'pending', 'it was started but no result was recorded (still running, or its process stopped)');
+        await append(slot.pending);
+        return earlier;
+      });
       const gate = this.options.allowIrreversible ?? false;
       const context: IrreversibleContext = { replayOf, ...(inProgress ? { inProgress: { at: inProgress.at } } : {}) };
       const approved = typeof gate === 'function' ? await gate(op, plan, input, context) : gate;
@@ -535,7 +628,14 @@ export class UndoableClient {
         if (replayOf) throw new ReplayBlockedError(operationId, plan, replayOf);
         if (inProgress) throw new ReplayInProgressError(operationId, plan, inProgress.at);
       }
-      return await this.perform(op, plan, input, fingerprint);
+      return await this.perform(op, plan, input, fingerprint, slot);
+    } catch (err) {
+      if (slot.pending && !slot.settled) {
+        // Sent, then something failed: it may have happened. Never sent (refused, or a read before it failed): void.
+        if (slot.sent) await this.recordUnfinished(slot, `the call did not finish (${(err as Error).message})`);
+        else await this.persist({ ...slot.pending, outcome: 'void' });
+      }
+      throw err;
     } finally {
       // By now a call that happened (or may have) is in the journal; one that failed or was refused left nothing to repeat.
       const rest = this.inFlight.get(fingerprint)!.filter((m) => m !== mark);
@@ -545,7 +645,7 @@ export class UndoableClient {
   }
 
   /** Make an approved write and journal it with its inverse. */
-  private async perform(op: Operation, plan: InversePlan, input: CallInput, fingerprint?: string): Promise<HttpResult & { entry?: JournalEntry }> {
+  private async perform(op: Operation, plan: InversePlan, input: CallInput, fingerprint?: string, slot?: WriteAhead): Promise<HttpResult & { entry?: JournalEntry }> {
     const operationId = op.id;
     const params = input.params ?? {};
     const pre: Sources = { params, query: input.query ?? {}, request: input.body };
@@ -575,6 +675,7 @@ export class UndoableClient {
 
     const path = fillPath(op.path, params);
     let response: HttpResult;
+    if (slot) slot.sent = true;
     try {
       response = await this.request(op.method, path, {
         query: input.query,
@@ -584,14 +685,21 @@ export class UndoableClient {
       });
     } catch (err) {
       // Timed out or cut off: the API may have acted. Journal it, so repeating it is caught as a replay.
-      if (fingerprint) throw new RequestCutOffError(await this.recordCutOff(op, plan, input, path, fingerprint, err as Error), err as Error);
+      if (slot) throw new RequestCutOffError(await this.recordUnfinished(slot, `the request did not finish (${(err as Error).message})`), err as Error);
       throw err;
     }
-    if (fingerprint && (response.status === 502 || response.status === 504)) {
+    if (slot && (response.status === 502 || response.status === 504)) {
       // A gateway gave up waiting for the API, which may still have acted: guard it like a request that didn't finish.
-      return { ...response, entry: await this.recordCutOff(op, plan, input, path, fingerprint, new Error(`HTTP ${response.status} from a gateway`), response) };
+      return { ...response, entry: await this.recordUnfinished(slot, `the request did not finish (HTTP ${response.status} from a gateway)`, response) };
     }
-    if (response.status >= 400) return response; // nothing happened, nothing to undo
+    if (response.status >= 400) {
+      // Nothing happened, nothing to undo.
+      if (slot?.pending) {
+        await this.persist({ ...slot.pending, outcome: 'void' });
+        slot.settled = true;
+      }
+      return response;
+    }
 
     const sources: Sources = { ...pre, response: response.data, responseHeaders: response.headers, before };
     const template = captured && before === null && plan.inverseIfMissing ? plan.inverseIfMissing : plan.inverse;
@@ -608,7 +716,7 @@ export class UndoableClient {
     }
 
     const entry: JournalEntry = {
-      seq: ++this.seq,
+      seq: slot?.seq ?? 0, // numbered below, as it is journaled
       session: this.session,
       at: new Date().toISOString(),
       operationId,
@@ -655,31 +763,92 @@ export class UndoableClient {
         entry.created = { param: createdBy[0], value: inverse.params[createdBy[0]]!, ...(createdBy[1].from === 'request' ? { chosen: true } : {}) };
       }
     }
-    this.journal.push(entry);
-    await this.persist(entry);
+    if (slot) {
+      // Replaces the pending entry written before the call.
+      this.insert(entry);
+      await this.persist(entry);
+      slot.settled = true;
+    } else {
+      await this.exclusive(async (append) => {
+        entry.seq = ++this.seq;
+        this.insert(entry);
+        await append(entry);
+      });
+    }
     return { ...response, entry };
   }
 
-  /** An irreversible or unknown call whose request didn't finish: it may or may not have happened. */
-  private async recordCutOff(op: Operation, plan: InversePlan, input: CallInput, path: string, fingerprint: string, err: Error, response?: HttpResult): Promise<JournalEntry> {
-    const entry: JournalEntry = {
-      seq: ++this.seq,
+  /** The journal entry of an irreversible or unknown call with no normal result (yet). */
+  private unfinishedEntry(op: Operation, plan: InversePlan, input: CallInput, fingerprint: string, seq: number, outcome: 'pending' | 'unknown', why: string): JournalEntry {
+    return {
+      seq,
       session: this.session,
       at: new Date().toISOString(),
       operationId: op.id,
-      request: { operationId: op.id, method: op.method, path, pathTemplate: op.path, params: { ...(input.params ?? {}) }, query: input.query, body: input.body, contentType: op.requestContentType },
-      response: response ?? { status: 0, data: undefined, headers: {} }, // 0: no response arrived
+      request: { operationId: op.id, method: op.method, path: safeFillPath(op.path, input.params ?? {}), pathTemplate: op.path, params: { ...(input.params ?? {}) }, query: input.query, body: input.body, contentType: op.requestContentType },
+      response: { status: 0, data: undefined, headers: {} }, // 0: no response arrived
       plan: { reversibility: plan.reversibility, strategy: plan.strategy, confidence: plan.confidence },
       inverse: null,
-      inverseError: `the request did not finish (${err.message}), so whether it happened is unknown`,
+      inverseError: `${why}, so whether it happened is unknown`,
       fingerprint,
-      outcome: 'unknown',
+      outcome,
       status: 'active',
       undone: false,
     };
-    this.journal.push(entry);
+  }
+
+  /** The call was sent but didn't finish: it may or may not have happened. Replaces its pending entry. */
+  private async recordUnfinished(slot: WriteAhead, why: string, response?: HttpResult): Promise<JournalEntry> {
+    const entry: JournalEntry = { ...slot.pending!, at: new Date().toISOString(), outcome: 'unknown', inverseError: `${why}, so whether it happened is unknown`, ...(response ? { response } : {}) };
+    this.insert(entry);
     await this.persist(entry);
+    slot.settled = true;
     return entry;
+  }
+
+  /** Add to the journal in seq order (an irreversible call is numbered when it starts, so it can finish after later ones). */
+  private insert(entry: JournalEntry) {
+    let i = this.journal.length;
+    while (i > 0 && this.journal[i - 1]!.seq > entry.seq) i--;
+    this.journal.splice(i, 0, entry);
+  }
+
+  /** Bring in what other writers of the journal added since it was last read. */
+  async refresh(): Promise<void> {
+    await this.ready();
+    if (this.store?.update) await this.store.update(async (newer) => this.merge(newer));
+  }
+
+  /** Run `fn` as the journal's only writer, after merging what other writers added; `append` saves in the same turn. */
+  private async exclusive<T>(fn: (append: (entry: JournalEntry) => Promise<void>) => Promise<T>): Promise<T> {
+    if (!this.store?.update) return fn((e) => this.persist(e));
+    return this.store.update((newer, append) => {
+      this.merge(newer);
+      return fn((e) => append(this.stored(e)));
+    });
+  }
+
+  /** Other writers' entries, latest version wins; their voided calls are dropped. This client's own are already current. */
+  private merge(newer: JournalEntry[]) {
+    let added = false;
+    for (const e of newer) {
+      this.seq = Math.max(this.seq, e.seq);
+      if (e.session === this.session || (e as { kind?: string }).kind === 'tool') continue;
+      const i = this.journal.findIndex((x) => x.seq === e.seq);
+      if (e.outcome === 'void') {
+        if (i >= 0) this.journal.splice(i, 1);
+        continue;
+      }
+      if (i >= 0) this.journal[i] = e;
+      else {
+        this.journal.push(e);
+        added = true;
+      }
+      for (const [param, map] of Object.entries(e.idMap ?? {})) {
+        for (const [oldId, newId] of Object.entries(map)) this.rememberId(param, oldId, newId);
+      }
+    }
+    if (added) this.journal.sort((a, b) => a.seq - b.seq);
   }
 
   /**
@@ -722,11 +891,15 @@ export class UndoableClient {
 
   /** Undo one entry (or seq). Default: the most recent entry not yet undone. */
   async undo(entryOrSeq?: JournalEntry | number, opts: UndoOptions = {}): Promise<HttpResult> {
-    await this.ready();
-    const target =
-      typeof entryOrSeq === 'number'
-        ? this.journal.find((e) => e.seq === entryOrSeq)
-        : entryOrSeq ?? [...this.journal].reverse().find((e) => e.status !== 'undone');
+    // Other writers' later entries can depend on this one: see them first.
+    if (!opts.dependentsChecked) await this.refresh();
+    else await this.ready();
+    // By default this session's latest write: other writers of a shared journal may have written since. A client that
+    // wrote nothing (opened to undo an earlier run) takes the journal's latest.
+    const latest = this.journal.some((e) => e.session === this.session)
+      ? [...this.journal].reverse().find((e) => e.session === this.session && e.status !== 'undone')
+      : [...this.journal].reverse().find((e) => e.status !== 'undone');
+    const target = typeof entryOrSeq === 'number' ? this.journal.find((e) => e.seq === entryOrSeq) : entryOrSeq ?? latest;
     if (!target) throw new Error(typeof entryOrSeq === 'number' ? `No journal entry #${entryOrSeq}` : 'Nothing to undo');
     if (target.status === 'undone') throw new UndoError(`Entry #${target.seq} is already undone`, target);
 
@@ -959,8 +1132,12 @@ export class UndoableClient {
 
   /** Save an entry to the store, without bodies the undo doesn't need when journalDetail is 'minimal'. */
   private async persist(entry: JournalEntry) {
-    if (!this.store) return;
-    if (this.options.journalDetail !== 'minimal') return this.store.save(entry);
+    await this.store?.save(this.stored(entry));
+  }
+
+  /** What the store keeps of an entry: all of it, or with journalDetail 'minimal' only what undo needs. */
+  private stored(entry: JournalEntry): JournalEntry {
+    if (this.options.journalDetail !== 'minimal') return entry;
     const slim: JournalEntry = {
       ...entry,
       // Conflict checks only compare values: keep hashes, not the values.
@@ -971,7 +1148,7 @@ export class UndoableClient {
       before: undefined,
       undoResponse: entry.undoResponse ? { status: entry.undoResponse.status, data: undefined, headers: {} } : undefined,
     };
-    return this.store.save(slim);
+    return slim;
   }
 
   private backoff(attempt: number) {
@@ -1410,6 +1587,24 @@ export function stableStringify(v: unknown): string {
     // Code-point order (like Python's sort_keys), so hashes and fingerprints agree across runtimes.
     x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x,
   ) ?? 'undefined';
+}
+
+/** The pending entry written before an irreversible or unknown call, and how far the call got. */
+interface WriteAhead {
+  seq: number;
+  pending?: JournalEntry;
+  /** The request was (being) sent: from here on, a failure means it may have happened. */
+  sent: boolean;
+  /** The pending entry has been replaced by the call's real outcome. */
+  settled: boolean;
+}
+
+function safeFillPath(path: string, params: Record<string, unknown>): string {
+  try {
+    return fillPath(path, params as Record<string, Scalar>);
+  } catch {
+    return path;
+  }
 }
 
 function fingerprintOf(operationId: string, input: CallInput): string {

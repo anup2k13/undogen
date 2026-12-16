@@ -16,6 +16,7 @@ place and Python agents get the same behaviour as the TypeScript client:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import copy
 from decimal import Decimal
 import hashlib
@@ -56,11 +57,12 @@ class ReplayBlockedError(IrreversibleOperationError):
     def __init__(self, operation_id: str, plan: dict, previous: dict):
         super().__init__(operation_id, plan)
         self.previous = previous
-        earlier = (
-            f"may already have run (#{previous['seq']} at {previous['at']} didn't finish)"
-            if previous.get("outcome") == "unknown"
-            else f"already ran as #{previous['seq']} at {previous['at']}"
-        )
+        if previous.get("outcome") == "unknown":
+            earlier = f"may already have run (#{previous['seq']} at {previous['at']} didn't finish)"
+        elif previous.get("outcome") == "pending":
+            earlier = f"was started as #{previous['seq']} at {previous['at']} with no result recorded yet (still running, or its process stopped)"
+        else:
+            earlier = f"already ran as #{previous['seq']} at {previous['at']}"
         self.args = (
             f"Refusing to repeat {operation_id}: an identical irreversible call {earlier}. "
             "Approve it with an allow_irreversible function (it receives replay_of) or set allow_replays.",
@@ -91,16 +93,14 @@ class RequestCutOffError(UndogenError):
         self.cause = cause
 
 
-class JournalInUseError(UndogenError):
-    """Another live session is writing to the same journal file."""
+class JournalLockedError(UndogenError):
+    """A journal file stayed locked longer than the store waits (a hung writer, or a lock left on another host)."""
 
-    def __init__(self, path: str, holder: dict):
+    def __init__(self, path: str, holder: Optional[dict], waited: float):
+        who = f"by process {holder.get('pid')} on {holder.get('host')} (since {holder.get('at')}) " if holder else ""
         super().__init__(
-            f"The journal {path} is in use by session {holder.get('session')} (process {holder.get('pid')} on "
-            f"{holder.get('host')}, since {holder.get('at')}). Two sessions writing to one journal would overwrite each "
-            "other's entries and miss each other's calls: give each agent its own journal, or stop the other one first. "
-            f"If no process is using it any more, delete {path}.lock. (Undoing from another process, as `undogen undo` "
-            "does, doesn't need the journal to be free.)"
+            f"The journal {path} has been locked {who}for over {int(waited * 1000)}ms. Writers hold it only for a "
+            f"moment, so it is probably left over: if no process is writing to the journal, delete {path}.lock."
         )
         self.path = path
         self.holder = holder
@@ -154,19 +154,31 @@ class DependencyError(UndoError):
         self.dependents = dependents
 
 
+def live_entries(versions: List[dict]) -> List[dict]:
+    """Latest version of each entry, in seq order; ``void`` entries are calls that never happened."""
+    by_seq: Dict[int, dict] = {}
+    for e in versions:
+        by_seq[e["seq"]] = e
+    return [by_seq[k] for k in sorted(by_seq) if by_seq[k].get("outcome") != "void"]
+
+
 class MemoryJournalStore:
     def __init__(self) -> None:
         self._entries: Dict[int, dict] = {}
 
     def load(self) -> List[dict]:
-        return [copy.deepcopy(e) for e in sorted(self._entries.values(), key=lambda e: e["seq"])]
+        return [copy.deepcopy(e) for e in live_entries(list(self._entries.values()))]
 
     def save(self, entry: dict) -> None:
         self._entries[entry["seq"]] = copy.deepcopy(entry)
 
 
+# Journal lock files this process holds right now (removed if it exits mid-write).
 _held_locks: Dict[str, str] = {}
 _exit_hook_installed = False
+# One writer at a time per journal file within this process (the lock file covers other processes).
+_file_locks: Dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
 
 
 def _release_held_locks() -> None:
@@ -194,107 +206,164 @@ def _alive(pid: Any) -> bool:
     return True
 
 
-class FileJournalStore:
-    """JSON Lines, compatible with the TypeScript FileJournalStore and ``undogen undo --journal``."""
+def _take_over(lock_path: str, stale_content: str) -> None:
+    """Move a stale lock file aside and remove it, unless someone replaced it with a live one meanwhile."""
+    aside = f"{lock_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        os.rename(lock_path, aside)
+    except OSError:
+        return  # already gone
+    try:
+        with open(aside, encoding="utf-8") as f:
+            moved = f.read()
+    except OSError:
+        moved = ""
+    if moved and moved != stale_content:
+        try:
+            os.link(aside, lock_path)  # not the stale one any more: put it back if the place is still free
+        except OSError:
+            pass
+    try:
+        os.unlink(aside)
+    except OSError:
+        pass
 
-    def __init__(self, path: str) -> None:
+
+class FileJournalStore:
+    """JSON Lines, compatible with the TypeScript FileJournalStore and ``undogen undo --journal``.
+
+    Several processes (Python or TypeScript) can write to it at once: every write holds ``<journal>.lock`` for a
+    moment, and new entries are numbered after everyone else's.
+    """
+
+    def __init__(self, path: str, lock_timeout: float = 10.0) -> None:
         self.path = path
-        self._held: Optional[str] = None
+        self.lock_timeout = lock_timeout
+        self._offset = 0  # how far this store has read the file
+        self._inode: Optional[int] = None  # which file that was (compaction replaces it)
 
     @property
     def lock_path(self) -> str:
         return self.path + ".lock"
 
-    def claim(self, session: str) -> None:
-        """Hold the journal for one session until ``release()`` or exit (same lock file as the TypeScript runtime).
-
-        A second live session writing to the same file raises JournalInUseError. A lock left by a process that is no
-        longer running on this host is taken over.
-        """
-        global _exit_hook_installed
-        if self._held is not None:
-            return
-        directory = os.path.dirname(self.path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        host = socket.gethostname()
-        mine = json.dumps({"pid": os.getpid(), "host": host, "session": session, "at": _now()}, separators=(",", ":"))
-        for attempt in range(4):
-            try:
-                fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                holder = None
-                try:
-                    with open(self.lock_path, encoding="utf-8") as f:
-                        holder = json.load(f)
-                except (OSError, ValueError):
-                    pass  # being written right now, or unreadable: treat as held
-                stale = bool(holder) and holder.get("host") == host and holder.get("pid") != os.getpid() and not _alive(holder.get("pid"))
-                if stale and attempt < 3:
-                    try:
-                        os.unlink(self.lock_path)
-                    except FileNotFoundError:
-                        pass
-                    continue
-                if holder is None and attempt < 3:
-                    time.sleep(0.02)
-                    continue
-                raise JournalInUseError(self.path, holder or {"pid": 0, "host": "unknown", "session": "unknown", "at": "unknown"})
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(mine)
-            break
-        self._held = mine
-        _held_locks[self.lock_path] = mine
-        if not _exit_hook_installed:
-            _exit_hook_installed = True
-            atexit.register(_release_held_locks)
-
-    def release(self) -> None:
-        """Let another session write to the journal (it is also released when the process exits)."""
-        if self._held is None:
-            return
-        try:
-            with open(self.lock_path, encoding="utf-8") as f:
-                if f.read() == self._held:
-                    os.unlink(self.lock_path)
-        except OSError:
-            pass
-        _held_locks.pop(self.lock_path, None)
-        self._held = None
-
     def load(self) -> List[dict]:
-        if not os.path.exists(self.path):
-            return []
-        by_seq: Dict[int, dict] = {}
-        with open(self.path, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    e = json.loads(line)
-                    by_seq[e["seq"]] = e
-        return [by_seq[k] for k in sorted(by_seq)]
+        return live_entries(self._read(0))
 
     def save(self, entry: dict) -> None:
-        directory = os.path.dirname(self.path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
+        with self._exclusive():
+            self._append(entry)
+
+    def update(self, fn: Callable[[List[dict], Callable[[dict], None]], Any]) -> Any:
+        """Run ``fn(newer, append)`` as the journal's only writer: ``newer`` holds what other writers saved since this
+        store last read (every version, voided ones too), ``append`` saves in the same turn."""
+        with self._exclusive():
+            return fn(self._read(self._offset), self._append)
+
+    def compact(self) -> dict:
+        """Rewrite the file with only the latest version of each entry, dropping calls that never happened. Atomic
+        (temp file + rename) and safe while others write: it holds the lock, and other stores read the new file again."""
+        with self._exclusive():
+            versions = self._read(0)
+            if not versions and self._inode is None:
+                return {"before": 0, "after": 0}
+            entries = live_entries(versions)
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(e, separators=(",", ":")) + "\n" for e in entries)
+            os.replace(tmp, self.path)
+            self._read(0)
+            return {"before": len(versions), "after": len(entries)}
+
+    # -- internals --
+
+    def _read(self, start: int) -> List[dict]:
+        """Complete lines from ``start`` on (from the beginning if the file was replaced), moving the read position."""
+        try:
+            f = open(self.path, "rb")
+        except FileNotFoundError:
+            self._offset, self._inode = 0, None
+            return []
+        with f:
+            st = os.fstat(f.fileno())
+            if st.st_ino != self._inode or st.st_size < start:
+                start = 0  # compacted (or replaced) since: read it all again
+            f.seek(start)
+            data = f.read()
+        end = data.rfind(b"\n") + 1  # a line without its newline is still being written (or was cut off by a crash)
+        entries = [json.loads(line) for line in data[:end].decode("utf-8").split("\n") if line.strip()]
+        self._offset, self._inode = start + end, st.st_ino
+        return entries
+
+    def _append(self, entry: dict) -> None:
         # Entries hold request and response bodies: create the file readable by its owner only.
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
-    def compact(self) -> dict:
-        """Rewrite the file with only the latest version of each entry, atomically (temp file + rename)."""
-        if not os.path.exists(self.path):
-            return {"before": 0, "after": 0}
-        with open(self.path, encoding="utf-8") as f:
-            before = sum(1 for line in f if line.strip())
-        entries = self.load()
-        tmp = f"{self.path}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.writelines(json.dumps(e, separators=(",", ":")) + "\n" for e in entries)
-        os.replace(tmp, self.path)
-        return {"before": before, "after": len(entries)}
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """The journal's only writer: first in this process, then across processes through the lock file."""
+        key = os.path.abspath(self.path)
+        with _file_locks_guard:
+            local = _file_locks.setdefault(key, threading.Lock())
+        with local:
+            directory = os.path.dirname(self.path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            mine = self._lock()
+            try:
+                yield
+            finally:
+                _held_locks.pop(self.lock_path, None)
+                try:
+                    with open(self.lock_path, encoding="utf-8") as f:
+                        if f.read() == mine:
+                            os.unlink(self.lock_path)
+                except OSError:
+                    pass
+
+    def _lock(self) -> str:
+        global _exit_hook_installed
+        host = socket.gethostname()
+        mine = json.dumps({"pid": os.getpid(), "host": host, "at": _now()}, separators=(",", ":"))
+        started = time.monotonic()
+        wait = 0.002
+        while True:
+            try:
+                fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(mine)
+                _held_locks[self.lock_path] = mine
+                if not _exit_hook_installed:
+                    _exit_hook_installed = True
+                    atexit.register(_release_held_locks)
+                return mine
+            raw, holder, age = "", None, 0.0
+            try:
+                with open(self.lock_path, encoding="utf-8") as f:
+                    raw = f.read()
+                age = time.time() - os.stat(self.lock_path).st_mtime
+                holder = json.loads(raw)
+            except (OSError, ValueError):
+                pass  # gone, or still being written
+            # Left behind: by a process no longer running on this host, by this process (nothing here holds it: the
+            # thread lock above lets one write through at a time), or half-written by a process that died creating it.
+            if isinstance(holder, dict):
+                stale = holder.get("host") == host and (holder.get("pid") == os.getpid() or not _alive(holder.get("pid")))
+            else:
+                holder = None
+                stale = raw != "" or age > 1.0
+            if stale:
+                _take_over(self.lock_path, raw)
+                continue
+            if time.monotonic() - started > self.lock_timeout:
+                raise JournalLockedError(self.path, holder, self.lock_timeout)
+            time.sleep(wait)
+            wait = min(wait * 2, 0.05)
 
 
 @dataclass
@@ -523,7 +592,9 @@ class UndoableClient:
         # Irreversible and unknown calls not finished yet (awaiting approval or running), by fingerprint.
         self._in_flight: Dict[str, List[dict]] = {}
         self._in_flight_lock = threading.Lock()
-        loaded = self.store.load()
+        # Numbering and the in-memory journal, when several threads write through this client.
+        self._journal_lock = threading.RLock()
+        loaded = live_entries(self.store.load())
         if any(e.get("kind") == "tool" for e in loaded):
             raise UndogenError("This journal was written by `undogen wrap` (tool calls, not HTTP requests); undo it with `undogen wrap --journal <file> --undo ... -- <server command>`")
         for entry in loaded:
@@ -565,11 +636,6 @@ class UndoableClient:
         plan = self.bundle.plans.get(operation_id)
         if plan is None:
             raise UndogenError(f"No undo plan for {operation_id}")
-        # Before anything is written (or a human asked): refuses if another live session writes to the same journal.
-        claim = getattr(self.store, "claim", None)
-        if callable(claim):
-            claim(self.session)
-
         if plan["reversibility"] not in ("irreversible", "unknown"):
             return self._perform(op, plan, operation_id, params, query, body, headers, None)
 
@@ -577,14 +643,27 @@ class UndoableClient:
         fingerprint = hashlib.sha256(
             _stable_js({"operationId": operation_id, "params": params, "query": query, "body": body}).encode()
         ).hexdigest()[:32]
-        replay_of = next((e for e in self.journal if e.get("fingerprint") == fingerprint), None)
         # Registered before approval, so two identical calls waiting on a human see each other.
         mark = {"at": _now()}
         with self._in_flight_lock:
             running = self._in_flight.get(fingerprint, [])
             in_progress = {"at": running[0]["at"]} if running else None
             self._in_flight[fingerprint] = running + [mark]
+        slot: Dict[str, Any] = {"pending": None, "sent": False, "settled": False}
         try:
+            # Look for an earlier identical call and journal this one as pending in the same turn, before asking anyone:
+            # another process making the same call at the same moment then sees it, and a crash mid-call leaves a trace.
+            def claim(append):
+                earlier = next((e for e in self.journal if e.get("fingerprint") == fingerprint), None)
+                self._seq += 1
+                slot["pending"] = self._unfinished_entry(
+                    op, plan, operation_id, params, query, body, fingerprint, self._seq, "pending",
+                    "it was started but no result was recorded (still running, or its process stopped)",
+                )
+                append(slot["pending"])
+                return earlier
+
+            replay_of = self._exclusive(claim)
             if not approved:
                 gate = self.allow_irreversible
                 call_input = {"params": params, "query": query, "body": body}
@@ -605,7 +684,15 @@ class UndoableClient:
                         raise ReplayBlockedError(operation_id, plan, replay_of)
                     if in_progress:
                         raise ReplayInProgressError(operation_id, plan, in_progress["at"])
-            return self._perform(op, plan, operation_id, params, query, body, headers, fingerprint)
+            return self._perform(op, plan, operation_id, params, query, body, headers, fingerprint, slot)
+        except BaseException as err:
+            if slot["pending"] and not slot["settled"]:
+                # Sent, then something failed: it may have happened. Never sent (refused, or a read before it failed): void.
+                if slot["sent"]:
+                    self._record_unfinished(slot, f"the call did not finish ({err})")
+                else:
+                    self._persist({**slot["pending"], "outcome": "void"})
+            raise
         finally:
             # By now a call that happened (or may have) is journaled; one that failed or was refused left nothing to repeat.
             with self._in_flight_lock:
@@ -625,6 +712,7 @@ class UndoableClient:
         body: Any,
         headers: Optional[Dict[str, str]],
         fingerprint: Optional[str],
+        slot: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """Make an approved write and journal it with its inverse."""
         sources: Dict[str, Any] = {"params": params, "query": query, "request": body}
@@ -653,18 +741,24 @@ class UndoableClient:
                 diff_before = None
 
         path = fill_path(op["path"], params)
+        if slot:
+            slot["sent"] = True
         try:
             response = self.request(op["method"], path, query=query, headers=headers, body=body, content_type=op.get("requestContentType"))
         except (UndogenError, OSError) as err:
             # Timed out or cut off: the API may have acted. Journal it, so repeating it is caught as a replay.
-            if fingerprint:
-                raise RequestCutOffError(self._record_cut_off(op, plan, operation_id, path, params, query, body, fingerprint, err), err) from err
+            if slot:
+                raise RequestCutOffError(self._record_unfinished(slot, f"the request did not finish ({err})"), err) from err
             raise
-        if fingerprint and response["status"] in (502, 504):
+        if slot and response["status"] in (502, 504):
             # A gateway gave up waiting for the API, which may still have acted: guard it like a request that didn't finish.
-            entry = self._record_cut_off(op, plan, operation_id, path, params, query, body, fingerprint, f"HTTP {response['status']} from a gateway", response)
+            entry = self._record_unfinished(slot, f"the request did not finish (HTTP {response['status']} from a gateway)", response)
             return {**response, "entry": entry}
         if response["status"] >= 400:
+            # Nothing happened, nothing to undo.
+            if slot:
+                self._persist({**slot["pending"], "outcome": "void"})
+                slot["settled"] = True
             return response
 
         sources.update({"response": response["data"], "responseHeaders": response["headers"], "before": before})
@@ -679,9 +773,8 @@ class UndoableClient:
         elif plan["strategy"] != "no-side-effects":
             inverse_error = "No inverse for this operation"
 
-        self._seq += 1
         entry: Dict[str, Any] = {
-            "seq": self._seq,
+            "seq": slot["pending"]["seq"] if slot else 0,  # numbered below, as it is journaled
             "session": self.session,
             "at": _now(),
             "operationId": operation_id,
@@ -744,8 +837,20 @@ class UndoableClient:
                 entry["created"] = {"param": created_by, "value": inverse["params"][created_by]}
                 if template["bindings"][created_by]["from"] == "request":
                     entry["created"]["chosen"] = True
-        self.journal.append(entry)
-        self._persist(entry)
+        if slot:
+            # Replaces the pending entry written before the call.
+            self._insert(entry)
+            self._persist(entry)
+            slot["settled"] = True
+        else:
+
+            def number(append):
+                self._seq += 1
+                entry["seq"] = self._seq
+                self._insert(entry)
+                append(self._stored(entry))
+
+            self._exclusive(number)
         return {**response, "entry": entry}
 
     def dependents_of(self, entry: dict) -> List[dict]:
@@ -792,13 +897,17 @@ class UndoableClient:
         cascade_within: Optional[str] = None,
         _dependents_checked: bool = False,
     ) -> dict:
-        """Undo one entry (or seq). Default: the most recent entry not yet undone."""
+        """Undo one entry (or seq). Default: this session's most recent entry not yet undone (the journal's, if this
+        client wrote nothing: opened to undo an earlier run)."""
+        if not _dependents_checked:
+            self.refresh()  # other writers' later entries can depend on this one: see them first
         if isinstance(entry, int):
             target = next((e for e in self.journal if e["seq"] == entry), None)
             if target is None:
                 raise UndogenError(f"No journal entry #{entry}")
         elif entry is None:
-            target = next((e for e in reversed(self.journal) if e["status"] != "undone"), None)
+            mine = any(e.get("session") == self.session for e in self.journal)
+            target = next((e for e in reversed(self.journal) if e["status"] != "undone" and (not mine or e.get("session") == self.session)), None)
             if target is None:
                 raise UndogenError("Nothing to undo")
         else:
@@ -1015,11 +1124,14 @@ class UndoableClient:
 
     # -- internals ------------------------------------------------------------
 
-    def _record_cut_off(self, op, plan, operation_id, path, params, query, body, fingerprint, err, response=None) -> dict:
-        """An irreversible or unknown call whose request didn't finish: it may or may not have happened."""
-        self._seq += 1
-        entry: Dict[str, Any] = {
-            "seq": self._seq,
+    def _unfinished_entry(self, op, plan, operation_id, params, query, body, fingerprint, seq, outcome, why) -> dict:
+        """The journal entry of an irreversible or unknown call with no normal result (yet)."""
+        try:
+            path = fill_path(op["path"], params)
+        except UndogenError:
+            path = op["path"]
+        return {
+            "seq": seq,
             "session": self.session,
             "at": _now(),
             "operationId": operation_id,
@@ -1033,24 +1145,84 @@ class UndoableClient:
                 "body": body,
                 "contentType": op.get("requestContentType"),
             },
-            "response": response or {"status": 0, "data": None, "headers": {}},  # 0: no response arrived
+            "response": {"status": 0, "data": None, "headers": {}},  # 0: no response arrived
             "plan": {k: plan[k] for k in ("reversibility", "strategy", "confidence")},
             "inverse": None,
-            "inverseError": f"the request did not finish ({err}), so whether it happened is unknown",
+            "inverseError": f"{why}, so whether it happened is unknown",
             "fingerprint": fingerprint,
-            "outcome": "unknown",
+            "outcome": outcome,
             "status": "active",
             "undone": False,
         }
-        self.journal.append(entry)
+
+    def _record_unfinished(self, slot: dict, why: str, response: Optional[dict] = None) -> dict:
+        """The call was sent but didn't finish: it may or may not have happened. Replaces its pending entry."""
+        entry = {**slot["pending"], "at": _now(), "outcome": "unknown", "inverseError": f"{why}, so whether it happened is unknown"}
+        if response is not None:
+            entry["response"] = response
+        self._insert(entry)
         self._persist(entry)
+        slot["settled"] = True
         return entry
 
+    def _insert(self, entry: dict) -> None:
+        """Add to the journal in seq order (an irreversible call is numbered when it starts, so it can finish after later ones)."""
+        with self._journal_lock:
+            i = len(self.journal)
+            while i > 0 and self.journal[i - 1]["seq"] > entry["seq"]:
+                i -= 1
+            self.journal.insert(i, entry)
+
+    def refresh(self) -> None:
+        """Bring in what other writers of the journal added since it was last read."""
+        update = getattr(self.store, "update", None)
+        if callable(update):
+            update(lambda newer, append: self._merge(newer))
+
+    def _exclusive(self, fn: Callable[[Callable[[dict], None]], Any]) -> Any:
+        """Run ``fn(append)`` as the journal's only writer, after merging what other writers added."""
+        update = getattr(self.store, "update", None)
+        with self._journal_lock:
+            if not callable(update):
+                return fn(lambda e: self.store.save(self._stored(e)))
+
+            def turn(newer, append):
+                self._merge(newer)
+                return fn(lambda e: append(self._stored(e)))
+
+            return update(turn)
+
+    def _merge(self, newer: List[dict]) -> None:
+        """Other writers' entries, latest version wins; their voided calls are dropped. This client's own are current."""
+        with self._journal_lock:
+            added = False
+            for e in newer:
+                self._seq = max(self._seq, e["seq"])
+                if e.get("session") == self.session or e.get("kind") == "tool":
+                    continue
+                i = next((k for k, x in enumerate(self.journal) if x["seq"] == e["seq"]), None)
+                if e.get("outcome") == "void":
+                    if i is not None:
+                        del self.journal[i]
+                    continue
+                if i is not None:
+                    self.journal[i] = e
+                else:
+                    self.journal.append(e)
+                    added = True
+                for param, mapping in (e.get("idMap") or {}).items():
+                    for old, new in mapping.items():
+                        self._id_map.setdefault(param, {})[old] = new
+            if added:
+                self.journal.sort(key=lambda x: x["seq"])
+
     def _persist(self, entry: dict) -> None:
-        """Save to the store; with journal_detail='minimal', without the bodies undo doesn't need."""
+        self.store.save(self._stored(entry))
+
+    def _stored(self, entry: dict) -> dict:
+        """What the store keeps: all of it, or with journal_detail='minimal' only what undo needs."""
         if self.journal_detail != "minimal":
-            self.store.save(entry)
-            return
+            return entry
         slim = {**entry, "request": {**entry["request"], "body": None}, "response": {"status": entry["response"]["status"], "data": None, "headers": {}}}
         refs = _body_refs(entry["request"].get("body"), entry["session"])
         if refs:
@@ -1060,7 +1232,7 @@ class UndoableClient:
         slim.pop("before", None)
         if entry.get("undoResponse"):
             slim["undoResponse"] = {"status": entry["undoResponse"]["status"], "data": None, "headers": {}}
-        self.store.save(slim)
+        return slim
 
     def _finish(self, target: dict, res: dict) -> dict:
         target["status"] = "undone"

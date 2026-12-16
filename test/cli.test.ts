@@ -92,15 +92,11 @@ describe('cli', () => {
   it('journal groups entries by session, and undo --session rolls back one agent run', async () => {
     const journal = join(dir, 'sessions.jsonl');
     const s = await loadSpec(spec);
-    const mondayStore = new FileJournalStore(journal);
-    const monday = await UndoableClient.open({ spec: s, baseUrl: server.url, store: mondayStore });
+    const monday = await UndoableClient.open({ spec: s, baseUrl: server.url, store: new FileJournalStore(journal) });
     const kept = ((await monday.call('createTodo', { body: { title: 'monday' } })).data as { id: string }).id;
-    await mondayStore.release(); // the run ends, as when its process exits
-    const tuesdayStore = new FileJournalStore(journal);
-    const tuesday = await UndoableClient.open({ spec: s, baseUrl: server.url, store: tuesdayStore });
+    const tuesday = await UndoableClient.open({ spec: s, baseUrl: server.url, store: new FileJournalStore(journal) });
     const a = ((await tuesday.call('createTodo', { body: { title: 'tuesday a' } })).data as { id: string }).id;
     const b = ((await tuesday.call('createTodo', { body: { title: 'tuesday b' } })).data as { id: string }).id;
-    await tuesdayStore.release();
 
     const listed = (await run('journal', '--journal', journal)).stdout;
     expect(listed).toMatch(new RegExp(`session ${monday.session} .* · 1 write\\n`));

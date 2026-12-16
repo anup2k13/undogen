@@ -130,6 +130,8 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       const replay = replayOf
         ? replayOf.outcome === 'unknown'
           ? ` An identical call (#${replayOf.seq} at ${replayOf.at}) didn't finish and may already have happened; this could do it again.`
+          : replayOf.outcome === 'pending'
+            ? ` An identical call (#${replayOf.seq}, started at ${replayOf.at}) has no result recorded yet: it may still be running, or its process stopped; this could do it again.`
           : ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
         : inProgress
           ? ` An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`
@@ -331,7 +333,7 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       if (err instanceof ToolReplayBlockedError && mode !== 'deny' && !canAsk) {
         const next = !err.previous
           ? "Don't retry it: wait for the first call's result."
-          : err.previous.outcome === 'unknown'
+          : err.previous.outcome === 'unknown' || err.previous.outcome === 'pending'
             ? "Don't retry it; tell the user the first call didn't finish and may already have happened."
             : "Don't retry it; tell the user it already ran.";
         text += ` Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. ${next}`;

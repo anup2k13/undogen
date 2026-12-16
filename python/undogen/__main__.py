@@ -86,8 +86,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  session {session}  {e['at'].replace('T', ' ')[:16]} UTC · {n} write{'' if n == 1 else 's'}")
             d = describe_entry(e)
             # A call that didn't finish may or may not have happened: say so instead of "active".
-            cut_off = e.get("outcome") == "unknown" and e["status"] != "undone"
-            status = "cut off" if cut_off else d["status"]
+            # 'cut off': sent, didn't finish. 'no result': started, nothing recorded since (still running, or its process stopped).
+            cut_off = e.get("outcome") in ("unknown", "pending") and e["status"] != "undone"
+            status = ("no result" if e.get("outcome") == "pending" else "cut off") if cut_off else d["status"]
             print(f"  #{str(d['seq']).ljust(4)} {status.ljust(9)} {d['operationId'].ljust(28)} {d['request'].ljust(40)} ↺ {d['undo'] or '(none)'}")
             if cut_off:
                 print(f"        {e['inverseError']}")

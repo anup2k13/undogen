@@ -88,10 +88,8 @@ def test_irreversible_gate_and_replays(bundle_path, server_url, tmp_path):
         blocked.call("sendReminder", params={"todoId": tid})
 
     path = str(tmp_path / "journal.jsonl")
-    first_store = FileJournalStore(path)
-    first = UndoableClient(bundle_path, server_url, allow_irreversible=True, store=first_store)
+    first = UndoableClient(bundle_path, server_url, allow_irreversible=True, store=FileJournalStore(path))
     first.call("sendReminder", params={"todoId": tid})
-    first_store.release()  # the first run ends, as when its process exits
     restarted = UndoableClient(bundle_path, server_url, allow_irreversible=True, store=FileJournalStore(path))
     with pytest.raises(ReplayBlockedError):
         restarted.call("sendReminder", params={"todoId": tid})
@@ -407,10 +405,8 @@ def test_minimal_journal_saved_again_is_not_hashed_twice(bundle_path, server_url
 
 def test_agent_tools_act_on_their_own_session(bundle_path, server_url, tmp_path):
     path = str(tmp_path / "sessions.jsonl")
-    earlier_store = FileJournalStore(path)
-    earlier = UndoableClient(bundle_path, server_url, store=earlier_store)
+    earlier = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     kept = earlier.call("createTodo", body={"title": "earlier session"})["data"]["id"]
-    earlier_store.release()  # the earlier run ends, as when its process exits
     now = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     now.call("createTodo", body={"title": "this session"})
     tools = {t.name: t for t in tool_definitions(now, only=[])}
@@ -447,10 +443,8 @@ def test_python_cli_sessions(bundle_path, server_url, tmp_path, capsys):
     from undogen.__main__ import main
 
     path = str(tmp_path / "sessions.jsonl")
-    monday_store = FileJournalStore(path)
-    monday = UndoableClient(bundle_path, server_url, store=monday_store)
+    monday = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     kept = monday.call("createTodo", body={"title": "monday"})["data"]["id"]
-    monday_store.release()  # the run ends, as when its process exits
     tuesday = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     a = tuesday.call("createTodo", body={"title": "tuesday a"})["data"]["id"]
     b = tuesday.call("createTodo", body={"title": "tuesday b"})["data"]["id"]
@@ -491,10 +485,8 @@ def test_rolling_back_a_session_does_not_cascade_into_another(bundle_path, serve
     from undogen.__main__ import main
 
     path = str(tmp_path / "cascade.jsonl")
-    a_store = FileJournalStore(path)
-    a = UndoableClient(bundle_path, server_url, store=a_store)
+    a = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     tid = a.call("createTodo", body={"title": "from A"})["data"]["id"]
-    a_store.release()  # A's run ends before B's starts
     b = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     b.call("createComment", params={"todoId": tid}, body={"text": "from B"})
     r = UndoableClient(bundle_path, server_url, store=FileJournalStore(path)).undo_all(session=a.session, cascade=True)

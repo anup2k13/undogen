@@ -273,7 +273,7 @@ describe('irreversible replays', () => {
     expect(server.sentReminders.length).toBe(sent);
     await expect(client.undo(2)).rejects.toThrow(/cannot be undone: the request did not finish .*whether it happened is unknown/);
 
-    await store.release(); // the agent restarts
+    // The agent restarts.
     const restarted = await UndoableClient.open({ spec, baseUrl: server.url, allowIrreversible: true, store: new FileJournalStore(path) });
     await expect(restarted.call('sendReminder', { params: { todoId: id } })).rejects.toBeInstanceOf(ReplayBlockedError);
     expect(server.sentReminders.length).toBe(sent);
@@ -457,10 +457,8 @@ describe('review fixes', () => {
 
   it('loads an existing journal even when constructed directly, so sequence numbers never collide', async () => {
     const path = join(dir, 'constructed.jsonl');
-    const firstStore = new FileJournalStore(path);
-    const first = new UndoableClient({ spec, baseUrl: server.url, store: firstStore });
+    const first = new UndoableClient({ spec, baseUrl: server.url, store: new FileJournalStore(path) });
     await first.call('createTodo', { body: { title: 'one' } });
-    await firstStore.release(); // the first run ends, as when its process exits
     const second = new UndoableClient({ spec, baseUrl: server.url, store: new FileJournalStore(path) });
     const res = await second.call('createTodo', { body: { title: 'two' } });
     expect(res.entry!.seq).toBe(2);

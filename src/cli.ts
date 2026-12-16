@@ -246,9 +246,10 @@ async function main(argv: string[]) {
         console.log(c.bold(`  session ${session}`) + c.dim(`  ${e.at.replace('T', ' ').slice(0, 16)} UTC · ${n} write${n === 1 ? '' : 's'}`));
       }
       // A call that didn't finish may or may not have happened: say so instead of "active".
-      const cutOff = e.outcome === 'unknown' && e.status !== 'undone';
+      // 'cut off': sent, didn't finish. 'no result': started, nothing recorded since (still running, or its process stopped).
+      const cutOff = (e.outcome === 'unknown' || e.outcome === 'pending') && e.status !== 'undone';
       const color = e.status === 'undone' ? c.dim : e.status === 'active' && !cutOff ? (s: string) => s : c.red;
-      const status = (cutOff ? 'cut off' : e.status).padEnd(9);
+      const status = (cutOff ? (e.outcome === 'pending' ? 'no result' : 'cut off') : e.status).padEnd(9);
       if (isTool(e)) {
         // Written by `undogen wrap`: a tool call and the tool call that undoes it.
         const undo = e.inverse ? `${e.inverse.tool} ${JSON.stringify(e.inverse.arguments)}` : `(none${e.inverseError && !cutOff ? `: ${e.inverseError}` : ''})`;

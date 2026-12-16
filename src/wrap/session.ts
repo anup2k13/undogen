@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { getPath, MemoryJournalStore, stableStringify, type JournalStore } from '../runtime.js';
+import { getPath, liveEntries, MemoryJournalStore, stableStringify, type JournalStore } from '../runtime.js';
 import { planKey, type ArgSource, type ToolCallTemplate, type ToolPlan } from './plans.js';
 
 /** Calls a tool on the wrapped server. */
@@ -42,8 +42,13 @@ export interface ToolEntry {
   check?: ToolCall & { expected: Record<string, unknown> };
   /** Fingerprint of an irreversible or unknown call (tool and arguments), used to catch accidental replays. */
   fingerprint?: string;
-  /** 'unknown': the call didn't finish (timed out, cancelled, connection lost), so it may or may not have happened. */
-  outcome?: 'unknown';
+  /**
+   * Set for irreversible and unknown calls whose result isn't the normal one:
+   * - 'pending': started (written before it was sent), no result recorded yet: still running, or its process stopped
+   * - 'unknown': sent, but didn't finish (timed out, cancelled, connection lost): it may or may not have happened
+   * - 'void': never happened (refused, or the server answered with an error); dropped when the journal is read
+   */
+  outcome?: 'pending' | 'unknown' | 'void';
   status: 'active' | 'undone' | 'failed' | 'conflict';
   undoError?: string;
   undoWarnings?: string[];
@@ -91,7 +96,9 @@ export class ToolReplayBlockedError extends ToolRefusedError {
       ? `started at ${inProgress?.at} and hasn't finished yet`
       : previous.outcome === 'unknown'
         ? `may already have run (#${previous.seq} at ${previous.at} didn't finish)`
-        : `already ran as #${previous.seq} at ${previous.at}`;
+        : previous.outcome === 'pending'
+          ? `was started as #${previous.seq} at ${previous.at} with no result recorded yet (still running, or its process stopped)`
+          : `already ran as #${previous.seq} at ${previous.at}`;
     this.message = `Refusing to repeat ${plan.tool}: an identical ${plan.reversibility} call ${earlier}, and repeating it was not approved.`;
     this.name = 'ToolReplayBlockedError';
   }
@@ -193,7 +200,7 @@ export class ToolSession {
   /** Open a session, loading earlier sessions' entries from the store. */
   static async open(options: ToolSessionOptions): Promise<ToolSession> {
     const s = new ToolSession(options);
-    const entries = await s.store.load();
+    const entries = liveEntries(await s.store.load());
     if (entries.some((e) => (e as { kind?: string }).kind !== 'tool')) {
       throw new Error('This journal holds entries written by `undogen mcp` or UndoableClient; give `undogen wrap` its own --journal file');
     }
@@ -225,8 +232,6 @@ export class ToolSession {
   async call(tool: string, args: Record<string, unknown>, options?: RequestOptions): Promise<{ result: CallToolResult; entry?: ToolEntry }> {
     let plan = this.planFor(tool, args);
     if (plan.strategy === 'no-side-effects') return { result: await this.options.call(tool, args, options) };
-    // Before anything is written (or a human asked): refuses if another live session writes to the same journal.
-    await this.store.claim?.(this.session);
     const flag = plan.unsafeFlags?.find((f) => args[f] === true);
     if (flag && plan.reversibility !== 'irreversible') {
       plan = { ...plan, reversibility: 'unknown', reasons: [`with ${flag}: true, ${tool} replaces something its undo can't put back`, ...plan.reasons] };
@@ -251,16 +256,45 @@ export class ToolSession {
     if (plan.reversibility !== 'irreversible' && plan.reversibility !== 'unknown') return this.run(tool, args, plan, before, undefined, options);
 
     const fingerprint = fingerprintOf(tool, args);
-    const replayOf = this.journal.find((e) => e.fingerprint === fingerprint);
     const inProgress = this.inFlight.get(fingerprint)?.[0];
     // Registered before approval, so two identical calls waiting on the human see each other.
     const mark = { at: new Date().toISOString() };
     this.inFlight.set(fingerprint, [...(this.inFlight.get(fingerprint) ?? []), mark]);
+    let pending: ToolEntry | undefined;
+    const slot = { sent: false, settled: false };
     try {
+      // Look for an earlier identical call and journal this one as pending in the same turn, before asking anyone:
+      // another process making the same call at the same moment then sees it, and a crash mid-call leaves a trace.
+      const replayOf = await this.exclusive(async (append) => {
+        const earlier = this.journal.find((e) => e.fingerprint === fingerprint);
+        pending = {
+          kind: 'tool',
+          seq: ++this.seq,
+          session: this.session,
+          at: new Date().toISOString(),
+          tool,
+          arguments: args,
+          reversibility: plan.reversibility,
+          strategy: plan.strategy,
+          inverseError: 'it was started but no result was recorded (still running, or its process stopped), so whether it happened is unknown',
+          fingerprint,
+          outcome: 'pending',
+          status: 'active',
+        };
+        await append(pending);
+        return earlier;
+      });
       if (!(await this.options.approve?.(plan, { tool, arguments: args }, { replayOf, ...(inProgress ? { inProgress: { at: inProgress.at } } : {}) }))) {
         throw replayOf || inProgress ? new ToolReplayBlockedError(plan, replayOf, inProgress) : new ToolRefusedError(plan);
       }
-      return await this.run(tool, args, plan, before, fingerprint, options);
+      return await this.run(tool, args, plan, before, fingerprint, options, { pending: pending!, slot });
+    } catch (err) {
+      // Never sent (refused): it didn't happen. (A call cut off after it was sent is journaled by run.)
+      if (pending && !slot.settled) {
+        if (slot.sent) await this.unfinished(pending, `the call did not finish (${(err as Error).message})`);
+        else await this.store.save({ ...pending, outcome: 'void' });
+      }
+      throw err;
     } finally {
       // By now a call that happened is in the journal; one that failed or was refused left nothing to repeat.
       const rest = this.inFlight.get(fingerprint)!.filter((m) => m !== mark);
@@ -277,37 +311,30 @@ export class ToolSession {
     before: unknown,
     fingerprint: string | undefined,
     options?: RequestOptions,
+    ahead?: { pending: ToolEntry; slot: { sent: boolean; settled: boolean } },
   ): Promise<{ result: CallToolResult; entry?: ToolEntry }> {
     let result: CallToolResult;
+    if (ahead) ahead.slot.sent = true;
     try {
       result = await this.options.call(tool, args, options);
     } catch (err) {
       // Timed out, cancelled or cut off: the wrapped server may have acted. Journal it, so repeating it is caught.
-      if (!fingerprint) throw err;
-      const entry: ToolEntry = {
-        kind: 'tool',
-        seq: ++this.seq,
-        session: this.session,
-        at: new Date().toISOString(),
-        tool,
-        arguments: args,
-        reversibility: plan.reversibility,
-        strategy: plan.strategy,
-        inverseError: `the call did not finish (${(err as Error).message}), so whether it happened is unknown`,
-        fingerprint,
-        outcome: 'unknown',
-        status: 'active',
-      };
-      this.journal.push(entry);
-      await this.store.save(entry);
-      throw new ToolCutOffError(entry, err as Error);
+      if (!ahead) throw err;
+      throw new ToolCutOffError(await this.unfinished(ahead.pending, `the call did not finish (${(err as Error).message})`, ahead.slot), err as Error);
     }
-    if (result.isError) return { result }; // nothing happened: nothing to undo
+    if (result.isError) {
+      // Nothing happened: nothing to undo.
+      if (ahead) {
+        await this.store.save({ ...ahead.pending, outcome: 'void' });
+        ahead.slot.settled = true;
+      }
+      return { result };
+    }
 
     const data = resultData(result);
     const entry: ToolEntry = {
       kind: 'tool',
-      seq: ++this.seq,
+      seq: ahead?.pending.seq ?? 0, // numbered below, as it is journaled
       session: this.session,
       at: new Date().toISOString(),
       tool,
@@ -349,8 +376,18 @@ export class ToolSession {
       }
     }
     // The write happened: journal it before anything else can fail.
-    this.journal.push(entry);
-    await this.store.save(entry);
+    if (ahead) {
+      // Replaces the pending entry written before the call.
+      this.insert(entry);
+      await this.store.save(entry);
+      ahead.slot.settled = true;
+    } else {
+      await this.exclusive(async (append) => {
+        entry.seq = ++this.seq;
+        this.insert(entry);
+        await append(entry);
+      });
+    }
     if (entry.inverse && plan.check && this.options.checkConflicts !== false) {
       // Record what the call left, as the server reports it, so undo can tell whether someone changed it since.
       try {
@@ -370,6 +407,56 @@ export class ToolSession {
       }
     }
     return { result, entry };
+  }
+
+  /** The call was sent but didn't finish: it may or may not have happened. Replaces its pending entry. */
+  private async unfinished(pending: ToolEntry, why: string, slot?: { settled: boolean }): Promise<ToolEntry> {
+    const entry: ToolEntry = { ...pending, at: new Date().toISOString(), outcome: 'unknown', inverseError: `${why}, so whether it happened is unknown` };
+    this.insert(entry);
+    await this.store.save(entry);
+    if (slot) slot.settled = true;
+    return entry;
+  }
+
+  /** Add to the journal in seq order (an irreversible call is numbered when it starts, so it can finish after later ones). */
+  private insert(entry: ToolEntry) {
+    let i = this.journal.length;
+    while (i > 0 && this.journal[i - 1]!.seq > entry.seq) i--;
+    this.journal.splice(i, 0, entry);
+  }
+
+  /** Bring in what other writers of the journal added since it was last read. */
+  async refresh(): Promise<void> {
+    if (this.store.update) await this.store.update(async (newer) => this.merge(newer));
+  }
+
+  /** Run `fn` as the journal's only writer, after merging what other writers added; `append` saves in the same turn. */
+  private async exclusive<T>(fn: (append: (entry: ToolEntry) => Promise<void>) => Promise<T>): Promise<T> {
+    if (!this.store.update) return fn((e) => this.store.save(e));
+    return this.store.update((newer, append) => {
+      this.merge(newer);
+      return fn(append);
+    });
+  }
+
+  /** Other writers' entries, latest version wins; their voided calls are dropped. This session's own are already current. */
+  private merge(newer: ToolEntry[]) {
+    let added = false;
+    for (const e of newer) {
+      this.seq = Math.max(this.seq, e.seq);
+      if (e.session === this.session || e.kind !== 'tool') continue;
+      const i = this.journal.findIndex((x) => x.seq === e.seq);
+      if (e.outcome === 'void') {
+        if (i >= 0) this.journal.splice(i, 1);
+        continue;
+      }
+      if (i >= 0) this.journal[i] = e;
+      else {
+        this.journal.push(e);
+        added = true;
+      }
+    }
+    if (added) this.journal.sort((a, b) => a.seq - b.seq);
   }
 
   private inverseOf(plan: ToolPlan, args: Record<string, unknown>, data: unknown, before: unknown): { call?: ToolCall; notRestored: string[] } {
@@ -421,6 +508,8 @@ export class ToolSession {
     target?: number | ToolEntry,
     opts: { force?: boolean; cascade?: boolean; cascadeWithin?: string; undone?: ToolEntry[]; dependentsChecked?: boolean } = {},
   ): Promise<ToolEntry> {
+    // Other writers' later calls can depend on this one: see them first.
+    if (!opts.dependentsChecked) await this.refresh();
     const entry =
       typeof target === 'object'
         ? target

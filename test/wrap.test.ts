@@ -197,7 +197,6 @@ describe('undogen wrap', () => {
     const journal = join(dir, 'wrap-replay.jsonl');
     const first = await setup({ irreversible: 'allow', journal });
     await first.call('send_email', { to: 'a@example.com', body: 'hi' });
-    await first.store!.release(); // the first run ends, as when its process exits
     const restored = await setup({ irreversible: 'allow', journal });
     const r = await restored.call('send_email', { to: 'a@example.com', body: 'hi' });
     expect(restored.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
@@ -232,8 +231,10 @@ describe('undogen wrap', () => {
     hold.release();
     expect((await first).isError).toBeFalsy();
     expect(allowed.state.emails.map((e) => e.to)).toEqual(['b@example.com', 'a@example.com']);
-    // Once the first call is journaled, a repeat is a replay of that entry.
-    expect(allowed.data(await allowed.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 2 });
+    // Once the first call is journaled, a repeat is a replay of that entry. (Numbered when it started: #1. The refused
+    // retry's number, #2, is skipped.)
+    expect(allowed.data(await allowed.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(allowed.session.journal.map((e) => [e.seq, e.arguments.to])).toEqual([[1, 'a@example.com'], [3, 'b@example.com']]);
 
     // With a way to ask, the human is told and decides.
     const prompts: string[] = [];
@@ -269,24 +270,33 @@ describe('undogen wrap', () => {
     hold.release();
 
     // Kept across restarts.
-    await w.store!.release();
     const restored = await setup({ irreversible: 'allow', journal });
     expect(restored.data(await restored.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
   });
 
-  it('refuses a second live wrap session on the same journal before calling the wrapped server', async () => {
+  it('shares a journal between wrap sessions: numbers stay unique, and a call one is making is a repeat for the other', async () => {
     const journal = join(dir, 'wrap-shared.jsonl');
-    const first = await setup({ journal });
-    await first.call('star_repository', { repo: 'a' });
-    const second = await setup({ journal });
-    const r = await second.call('star_repository', { repo: 'b' });
-    expect(second.data(r)).toMatchObject({ error: 'JournalInUseError' });
-    expect(second.data(r).message).toMatch(new RegExp(`in use by session ${first.session.session} .*give each agent its own journal`));
-    expect(second.state.starred.has('b')).toBe(false);
-    expect((await second.call('list_issues', { repo: 'r' })).isError).toBeFalsy(); // reads still pass through
-    await first.store!.release();
-    expect((await second.call('star_repository', { repo: 'b' })).isError).toBeFalsy();
-    await second.store!.release();
+    const a = { to: 'a@example.com', body: 'hi' };
+    const one = await setup({ irreversible: 'allow', journal });
+    const two = await setup({ irreversible: 'allow', journal });
+    await one.call('star_repository', { repo: 'x' });
+    await two.call('star_repository', { repo: 'y' });
+    const hold = holdSends(one.state);
+    const first = one.call('send_email', a);
+    await hold.started;
+    // The other session (its own store, as another process would have) sees the pending call in the journal.
+    const r = await two.call('send_email', a);
+    expect(two.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 3 });
+    expect(two.data(r).message).toMatch(/was started as #3 at \S+ with no result recorded yet.*first call didn't finish and may already have happened/);
+    expect(two.state.emails).toEqual([]);
+    hold.release();
+    await first;
+    const entries = await new FileJournalStore<ToolEntry>(journal).load();
+    expect(entries.map((e) => [e.seq, e.session === one.session.session ? 'one' : 'two', e.tool, e.outcome ?? 'ok'])).toEqual([
+      [1, 'one', 'star_repository', 'ok'],
+      [2, 'two', 'star_repository', 'ok'],
+      [3, 'one', 'send_email', 'ok'],
+    ]);
   });
 
   it('tells the agent a cut-off call may have happened, and under which entry', async () => {
