@@ -31,14 +31,17 @@ import { maskedJson } from '../mcp.js';
 import type { JournalStore } from '../runtime.js';
 import { VERSION } from '../version.js';
 import { describePlan, planTools, type McpTool, type ToolOverrides, type ToolPlan } from './plans.js';
-import { ToolConflictError, ToolDependencyError, ToolRefusedError, ToolSession, ToolUndoError, type ToolEntry } from './session.js';
+import { ToolConflictError, ToolCutOffError, ToolDependencyError, ToolRefusedError, ToolReplayBlockedError, ToolSession, ToolUndoError, type ToolEntry } from './session.js';
 
 export interface WrapOptions {
   /** A client already connected to the server being wrapped. */
   upstream: Client;
   overrides?: ToolOverrides;
   store?: JournalStore<ToolEntry>;
-  /** How irreversible and unknown calls are approved (as in `undogen mcp`). Default 'ask'. */
+  /**
+   * How irreversible and unknown calls are approved (as in `undogen mcp`). Default 'ask'.
+   * 'allow' still asks about exact repeats of an earlier call, and refuses them when the client can't ask.
+   */
   irreversible?: 'ask' | 'allow' | 'deny';
 }
 
@@ -62,6 +65,7 @@ function describeEntry(e: ToolEntry) {
     tool: e.tool,
     arguments: e.arguments,
     status: e.status,
+    ...(e.outcome ? { outcome: e.outcome } : {}),
     reversibility: e.reversibility,
     undo: e.inverse ? `${e.inverse.tool} ${maskedJson(e.inverse.arguments, 200)}` : null,
     ...(e.inverseError ? { cannotUndo: e.inverseError } : {}),
@@ -118,13 +122,23 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
     call: async (name, args, opts) => (await options.upstream.callTool({ name, arguments: args }, undefined, opts)) as CallToolResult,
     plans,
     store: options.store,
-    approve: async (plan, call) => {
+    approve: async (plan, call, { replayOf, inProgress }) => {
       if (mode === 'deny') return false;
-      if (mode === 'allow') return true;
+      // Exact repeats are still put to the human: an agent retrying, running calls in parallel or restored from a checkpoint would do it twice.
+      if (mode === 'allow' && !replayOf && !inProgress) return true;
       if (!server.getClientCapabilities()?.elicitation) return false;
+      const replay = replayOf
+        ? replayOf.outcome === 'unknown'
+          ? ` An identical call (#${replayOf.seq} at ${replayOf.at}) didn't finish and may already have happened; this could do it again.`
+          : replayOf.outcome === 'pending'
+            ? ` An identical call (#${replayOf.seq}, started at ${replayOf.at}) has no result recorded yet: it may still be running, or its process stopped; this could do it again.`
+          : ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
+        : inProgress
+          ? ` An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`
+          : '';
       const res = await server.elicitInput({
         mode: 'form',
-        message: `The agent wants to call ${call.tool} ${maskedJson(call.arguments)}. It is ${plan.reversibility}: ${plan.reasons[0]}. Allow it?`,
+        message: `The agent wants to call ${call.tool} ${maskedJson(call.arguments)}. It is ${plan.reversibility}: ${plan.reasons[0]}.${replay} Allow it?`,
         requestedSchema: {
           type: 'object',
           properties: { approve: { type: 'boolean', title: 'Allow this call', description: 'undogen cannot undo it' } },
@@ -315,17 +329,31 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
     } catch (err) {
       const e = err as Error;
       let text = e.message;
-      if (err instanceof ToolRefusedError && mode === 'ask' && !server.getClientCapabilities()?.elicitation) {
+      const canAsk = !!server.getClientCapabilities()?.elicitation;
+      if (err instanceof ToolReplayBlockedError && mode !== 'deny' && !canAsk) {
+        const next = !err.previous
+          ? "Don't retry it: wait for the first call's result."
+          : err.previous.outcome === 'unknown' || err.previous.outcome === 'pending'
+            ? "Don't retry it; tell the user the first call didn't finish and may already have happened."
+            : "Don't retry it; tell the user it already ran.";
+        text += ` Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. ${next}`;
+      } else if (err instanceof ToolRefusedError && mode === 'ask' && !canAsk) {
         text += ' This MCP client cannot ask a human for approval, so undogen refused. Start undogen wrap with --irreversible allow to permit these calls.';
       }
       const extra =
-        err instanceof ToolConflictError
-          ? { entry: err.entry.seq, conflicts: err.conflicts }
-          : err instanceof ToolDependencyError
-            ? { entry: err.entry.seq, dependents: err.dependents.map((d) => d.seq) }
-            : err instanceof ToolUndoError
-              ? { entry: err.entry.seq, status: err.entry.status }
-              : {};
+        err instanceof ToolCutOffError
+          ? { entry: err.entry.seq, outcome: 'unknown' }
+          : err instanceof ToolReplayBlockedError
+            ? err.previous
+              ? { replayOf: err.previous.seq }
+              : { inProgress: true }
+            : err instanceof ToolConflictError
+              ? { entry: err.entry.seq, conflicts: err.conflicts }
+              : err instanceof ToolDependencyError
+                ? { entry: err.entry.seq, dependents: err.dependents.map((d) => d.seq) }
+                : err instanceof ToolUndoError
+                  ? { entry: err.entry.seq, status: err.entry.status }
+                  : {};
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: e.name, message: text, ...extra }) }] };
     }
   });

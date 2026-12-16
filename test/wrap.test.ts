@@ -26,7 +26,8 @@ async function setup(opts: { irreversible?: 'ask' | 'allow' | 'deny'; elicit?: b
   await upstreamServer.connect(up1);
   const upstream = new Client({ name: 'undogen', version: '1' });
   await upstream.connect(up2);
-  const { server, session } = await createWrapServer({ upstream, irreversible: opts.irreversible, store: opts.journal ? new FileJournalStore<ToolEntry>(opts.journal) : undefined });
+  const store = opts.journal ? new FileJournalStore<ToolEntry>(opts.journal) : undefined;
+  const { server, session } = await createWrapServer({ upstream, irreversible: opts.irreversible, store });
   const agent = new Client({ name: 'agent', version: '1' }, { capabilities: opts.elicit !== undefined ? { elicitation: { form: {} } } : {} });
   if (opts.elicit !== undefined) {
     agent.setRequestHandler(ElicitRequestSchema, async (req) => {
@@ -39,7 +40,7 @@ async function setup(opts: { irreversible?: 'ask' | 'allow' | 'deny'; elicit?: b
   await agent.connect(b);
   const call = async (name: string, args: Record<string, unknown> = {}) => (await agent.callTool({ name, arguments: args })) as CallToolResult;
   const data = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
-  return { agent, state, call, data, session, addTools, upstreamServer };
+  return { agent, state, call, data, session, addTools, upstreamServer, store };
 }
 
 describe('planTools', () => {
@@ -157,6 +158,182 @@ describe('undogen wrap', () => {
     const allowed = await setup({ irreversible: 'allow' });
     const out = await allowed.call('create_or_update_file', { repo: 'r', path: 'a', content: 'x' });
     expect((out.content.at(-1) as { text: string }).text).toBe('undogen: journaled as #1; it cannot be undone (no inverse).');
+  });
+
+  it('asks again before repeating an identical irreversible call, even with --irreversible allow', async () => {
+    // Without a way to ask, an exact repeat is refused, and the agent is told not to retry.
+    const allowed = await setup({ irreversible: 'allow' });
+    await allowed.call('send_email', { to: 'a@example.com', body: 'hi' });
+    const again = await allowed.call('send_email', { body: 'hi', to: 'a@example.com' }); // same call, keys reordered
+    expect(again.isError).toBe(true);
+    expect(allowed.data(again)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(allowed.data(again).message).toMatch(/identical irreversible call already ran as #1 .*Don't retry it/);
+    expect(allowed.data(again).message).not.toMatch(/--irreversible allow/);
+    expect(allowed.state.emails).toHaveLength(1);
+    // Different arguments are a different call.
+    expect((await allowed.call('send_email', { to: 'b@example.com', body: 'hi' })).isError).toBeFalsy();
+    expect(allowed.state.emails).toHaveLength(2);
+    expect(allowed.session.journal.map((e) => e.fingerprint)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/), expect.stringMatching(/^[0-9a-f]{32}$/)]);
+
+    // With a way to ask, the human is told it would happen again, and decides.
+    const prompts: string[] = [];
+    const asked = await setup({ irreversible: 'allow', elicit: true, prompts });
+    await asked.call('create_or_update_file', { repo: 'r', path: 'a', content: 'x' });
+    expect(prompts).toEqual([]);
+    await asked.call('create_or_update_file', { repo: 'r', path: 'a', content: 'x' });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatch(/It is unknown: .*\. An identical call already ran as #1 at \S+; this would do it again\. Allow it\?$/);
+    expect(asked.session.journal).toHaveLength(2);
+
+    const declined = await setup({ elicit: false });
+    // A human who declines the repeat gets the replay error, not a plain refusal.
+    declined.session.journal.push({ ...allowed.session.journal[0]!, session: 'earlier' });
+    const r = await declined.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect(declined.data(r).error).toBe('ToolReplayBlockedError');
+    expect(declined.state.emails).toEqual([]);
+  });
+
+  it('recognises a replay across restarts with a persisted journal', async () => {
+    const journal = join(dir, 'wrap-replay.jsonl');
+    const first = await setup({ irreversible: 'allow', journal });
+    await first.call('send_email', { to: 'a@example.com', body: 'hi' });
+    const restored = await setup({ irreversible: 'allow', journal });
+    const r = await restored.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect(restored.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(restored.state.emails).toEqual([]);
+  });
+
+  /** Holds send_email on the wrapped server: `started` resolves once a call reaches it, `release()` lets them all finish. */
+  const holdSends = (state: { beforeSend?: () => Promise<void> }) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    state.beforeSend = async () => {
+      entered();
+      await released;
+    };
+    return { started, release };
+  };
+
+  it('treats an identical call that is still running as a repeat', async () => {
+    const a = { to: 'a@example.com', body: 'hi' };
+    const allowed = await setup({ irreversible: 'allow' });
+    const hold = holdSends(allowed.state);
+    const first = allowed.call('send_email', a); // e.g. timed out on the agent's side, still running upstream
+    await hold.started;
+    const retry = await allowed.call('send_email', a);
+    expect(allowed.data(retry)).toMatchObject({ error: 'ToolReplayBlockedError', inProgress: true });
+    expect(allowed.data(retry).message).toMatch(/identical irreversible call started at \S+ and hasn't finished yet.*wait for the first call's result/);
+    // A different call isn't held up by it.
+    allowed.state.beforeSend = undefined;
+    expect((await allowed.call('send_email', { to: 'b@example.com', body: 'hi' })).isError).toBeFalsy();
+    hold.release();
+    expect((await first).isError).toBeFalsy();
+    expect(allowed.state.emails.map((e) => e.to)).toEqual(['b@example.com', 'a@example.com']);
+    // Once the first call is journaled, a repeat is a replay of that entry. (Numbered when it started: #1. The refused
+    // retry's number, #2, is skipped.)
+    expect(allowed.data(await allowed.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(allowed.session.journal.map((e) => [e.seq, e.arguments.to])).toEqual([[1, 'a@example.com'], [3, 'b@example.com']]);
+
+    // With a way to ask, the human is told and decides.
+    const prompts: string[] = [];
+    const asked = await setup({ irreversible: 'allow', elicit: true, prompts });
+    const held = holdSends(asked.state);
+    const one = asked.call('send_email', a);
+    await held.started;
+    const two = asked.call('send_email', a);
+    await expect.poll(() => prompts.length).toBe(1);
+    expect(prompts[0]).toMatch(/An identical call started at \S+ and hasn't finished yet; this would do it a second time\. Allow it\?$/);
+    held.release();
+    await Promise.all([one, two]);
+    expect(asked.state.emails).toHaveLength(2); // approved: sent twice, as the human chose
+  });
+
+  it('journals a call the agent gave up on, so retrying it is caught even though it may have happened', async () => {
+    const a = { to: 'a@example.com', body: 'hi' };
+    const journal = join(dir, 'wrap-cut-off.jsonl');
+    const w = await setup({ irreversible: 'allow', journal });
+    const hold = holdSends(w.state);
+    // The agent's request times out; the cancellation reaches the wrapped server, which may or may not have sent it.
+    await expect(w.agent.callTool({ name: 'send_email', arguments: a }, undefined, { timeout: 50 })).rejects.toThrow(/timed out/i);
+    await expect.poll(() => w.session.journal.length).toBe(1);
+    expect(w.session.journal[0]).toMatchObject({ seq: 1, tool: 'send_email', outcome: 'unknown', status: 'active', fingerprint: expect.any(String) });
+    expect(w.session.journal[0]!.inverseError).toMatch(/did not finish .*whether it happened is unknown/);
+
+    const retry = await w.call('send_email', a);
+    expect(w.data(retry)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(w.data(retry).message).toMatch(/may already have run \(#1 at \S+ didn't finish\).*first call didn't finish and may already have happened/);
+    expect(w.data(await w.call('undogen_journal')).entries[0]).toMatchObject({ seq: 1, outcome: 'unknown', undo: null });
+    const undo = await w.call('undogen_undo', { seq: 1 });
+    expect(w.data(undo).message).toMatch(/cannot be undone: the call did not finish/);
+    hold.release();
+
+    // Kept across restarts.
+    const restored = await setup({ irreversible: 'allow', journal });
+    expect(restored.data(await restored.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+  });
+
+  it('shares a journal between wrap sessions: numbers stay unique, and a call one is making is a repeat for the other', async () => {
+    const journal = join(dir, 'wrap-shared.jsonl');
+    const a = { to: 'a@example.com', body: 'hi' };
+    const one = await setup({ irreversible: 'allow', journal });
+    const two = await setup({ irreversible: 'allow', journal });
+    await one.call('star_repository', { repo: 'x' });
+    await two.call('star_repository', { repo: 'y' });
+    const hold = holdSends(one.state);
+    const first = one.call('send_email', a);
+    await hold.started;
+    // The other session (its own store, as another process would have) sees the pending call in the journal.
+    const r = await two.call('send_email', a);
+    expect(two.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 3 });
+    expect(two.data(r).message).toMatch(/was started as #3 at \S+ with no result recorded yet.*first call didn't finish and may already have happened/);
+    expect(two.state.emails).toEqual([]);
+    hold.release();
+    await first;
+    const entries = await new FileJournalStore<ToolEntry>(journal).load();
+    expect(entries.map((e) => [e.seq, e.session === one.session.session ? 'one' : 'two', e.tool, e.outcome ?? 'ok'])).toEqual([
+      [1, 'one', 'star_repository', 'ok'],
+      [2, 'two', 'star_repository', 'ok'],
+      [3, 'one', 'send_email', 'ok'],
+    ]);
+  });
+
+  it('tells the agent a cut-off call may have happened, and under which entry', async () => {
+    const { ToolSession, ToolCutOffError } = await import('../src/wrap/session.js');
+    const session = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      call: async () => Promise.reject(new Error('MCP error -32001: Request timed out')),
+      approve: async () => true,
+    });
+    const err = await session.call('send_email', { to: 'a@example.com', body: 'hi' }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(ToolCutOffError);
+    expect((err as Error).message).toBe(
+      'MCP error -32001: Request timed out. send_email may or may not have happened: undogen journaled it as #1, so repeating it will ask first. Check whether it happened before retrying.',
+    );
+    expect(((err as InstanceType<typeof ToolCutOffError>).cause as Error).message).toBe('MCP error -32001: Request timed out');
+    // A reversible write that is cut off has nothing to guard, and is not journaled.
+    await expect(session.call('star_repository', { repo: 'r' })).rejects.toThrow('Request timed out');
+    expect(session.journal).toHaveLength(1);
+  });
+
+  it('forgets a call the server refused, or the human did, so retrying it is not a repeat', async () => {
+    const { ToolSession, ToolRefusedError } = await import('../src/wrap/session.js');
+    const contexts: unknown[] = [];
+    let outcome: 'error' | 'ok' = 'error';
+    const session = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      call: async () => (outcome === 'error' ? { isError: true, content: [{ type: 'text', text: 'smtp down' }] } : { content: [{ type: 'text', text: '{"sent":true}' }] }),
+      approve: async (_plan, _call, ctx) => (contexts.push(ctx), contexts.length !== 2),
+    });
+    const send = () => session.call('send_email', { to: 'a@example.com', body: 'hi' });
+    expect((await send()).result.isError).toBe(true); // the server said no: nothing happened
+    const refused = await send().catch((e: Error) => e);
+    expect(refused).toBeInstanceOf(ToolRefusedError);
+    expect((refused as Error).name).toBe('ToolRefusedError'); // a plain refusal, not a replay
+    outcome = 'ok';
+    expect((await send()).entry).toBeDefined();
+    expect(contexts).toEqual([{}, {}, {}]); // no earlier or running identical call, each time
   });
 
   it("passes the server's errors through without journaling them", async () => {

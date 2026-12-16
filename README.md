@@ -97,9 +97,9 @@ From a clone, run `npm ci && npm run build` and use `node dist/cli.js` in place 
 You can also install the [GitHub release artifacts](https://github.com/anup2k13/undogen/releases/latest) directly. Download the files and verify them against the SHA256SUMS file first.
 
 ```bash
-npm install ./undogen-0.1.0.tgz
+npm install ./undogen-0.2.0.tgz
 npx --no-install undogen --version
-python -m pip install ./undogen-0.1.0-py3-none-any.whl
+python -m pip install ./undogen-0.2.0-py3-none-any.whl
 ```
 
 </details>
@@ -195,6 +195,10 @@ Undo is careful about the world having moved on:
 - **Ids changed?** When undoing a delete re-creates a resource under a new id, older journal entries follow the new id automatically.
 - **Retries are safe.** Undo requests carry an `Idempotency-Key`; rate limits (`429`, `Retry-After`), timeouts and `5xx` are retried where repeating is safe.
 - **No accidental replays.** An identical irreversible call (same operation and arguments) is refused a second time with `ReplayBlockedError`, even when irreversible calls are allowed. That protects against an agent restored from a checkpoint repeating a payment or an email. An approval function sees `replayOf` and can allow it explicitly.
+  - *Still running:* a repeat sent while the first call hasn't finished (a retry after a timeout, or the same call twice in parallel) is refused with `ReplayInProgressError`; an approval function sees `inProgress`.
+  - *Cut off:* an irreversible request that doesn't finish (timeout, lost connection) may still have happened on the server. It is journaled with `outcome: 'unknown'` and the call throws `RequestCutOffError` (the original error is its `cause`), so a retry, even after a restart, counts as a replay. It can't be undone: undogen can't tell what to undo. A `502` or `504` (a gateway that gave up waiting) is treated the same way, but the response is returned as usual, with the entry.
+  - *Crashed:* an irreversible call is journaled as `outcome: 'pending'` before it is sent, and the entry is replaced by its result. If the process dies mid-call, the pending entry stays, so the next run treats a repeat as a replay too. (A refused call, or one the API answered with an error, is marked `void` and dropped when the journal is read; its number is skipped.)
+  - A call that got an error response, or that was refused, isn't journaled, so retrying it isn't a replay.
 
 For type-checked calls, generate interfaces from the spec and wrap the client:
 
@@ -219,7 +223,9 @@ npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undo
 npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --session 8d626b94
 ```
 
-`undogen journal` lists entries under one heading per session (each client or MCP server run is a session); `--session <id>` rolls back everything one agent run did and nothing else: with `--cascade`, a write another session built on refuses the undo rather than being undone too. `python -m undogen` takes the same flags.
+`undogen journal` lists entries under one heading per session (each client or MCP server run is a session); `--session <id>` rolls back everything one agent run did and nothing else: with `--cascade`, a write another session built on refuses the undo rather than being undone too. `python -m undogen` takes the same flags. Calls that didn't finish are listed as `cut off`, and calls with no result recorded (still running, or their process died) as `no result`.
+
+**Several agents can share a journal file**, in any mix of TypeScript and Python processes. Every write holds `<journal>.lock` for a moment, reads what the others appended since, and numbers its entry after theirs. A replay check happens in the same turn as writing the pending entry. So when two processes make the same irreversible call at the same moment, one makes it and the other gets `ReplayBlockedError`. Undo first reads what others appended, so it refuses to orphan another process's later write. `undo()` with no argument undoes this session's latest write, not another agent's. A lock left by a crashed process on the same host is taken over; a writer waits up to 10 s (`new FileJournalStore(path, { lockTimeoutMs })`) for a lock held on another host, then fails with `JournalLockedError`. `undogen journal --compact` is safe while others write. Custom stores opt in by implementing `update()`; without it, one process writes at a time.
 
 Query parameters, form and multipart bodies, header functions and a `beforeRequest` hook (for request signing) are supported.
 
@@ -268,7 +274,7 @@ Tools don't come with routes, so plans come from names, input schemas, annotatio
 | `send_email`, `merge_pull_request`, other `delete_*` | irreversible: asks the human |
 | `create_or_update_file`, `edit_file` (when `read_file` can't return what it writes) | unknown: asks the human |
 
-**Safety.** Irreversible and unknown calls ask the human, as in `undogen mcp`. So does a call whose plan depends on a read that failed first (an update's or a delete's snapshot), and one with a flag like `replace_parent: true` that makes it replace what undo can't put back. A plan that rests on a guess about a result the tool doesn't declare says so; if a real call disproves it, that call is journaled as not undoable and later calls of the tool ask first. Undoing a create that later calls use (same id under the same argument name, or an id-like string anywhere) is refused unless `cascade: true` undoes those first.
+**Safety.** Irreversible and unknown calls ask the human, as in `undogen mcp`. An exact repeat of one (same tool and arguments, also found in a `--journal` from an earlier run, or still running, as when an agent retries after a timeout) is asked about again even with `--irreversible allow`, with the earlier call named in the prompt; a client that can't ask gets it refused (`ToolReplayBlockedError`). A call the agent gave up on (timed out or cancelled) may still have happened on the wrapped server: it is journaled as `outcome: unknown`, so retrying it counts as a repeat too. A call the server answered with an error, or that was refused, doesn't count. So does a call whose plan depends on a read that failed first (an update's or a delete's snapshot), and one with a flag like `replace_parent: true` that makes it replace what undo can't put back. A plan that rests on a guess about a result the tool doesn't declare says so; if a real call disproves it, that call is journaled as not undoable and later calls of the tool ask first. Undoing a create that later calls use (same id under the same argument name, or an id-like string anywhere) is refused unless `cascade: true` undoes those first.
 
 **Hosted servers.** Use `--url` and header auth instead of a command: `undogen wrap --url https://api.githubcopilot.com/mcp/ --header 'authorization: Bearer ${GITHUB_TOKEN}'`. undogen fills `${VAR}` in header values from its environment, so in an MCP client config the token stays in `env` rather than in `args`; non-local URLs must be https.
 

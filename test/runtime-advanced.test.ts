@@ -10,6 +10,8 @@ import {
   loadSpec,
   parseSpec,
   ReplayBlockedError,
+  ReplayInProgressError,
+  RequestCutOffError,
   UndoableClient,
   type ApiSpec,
   type ClientOptions,
@@ -201,6 +203,102 @@ describe('irreversible replays', () => {
     await client.call('sendReminder', { params: { todoId: id } });
     await client.call('sendReminder', { params: { todoId: id } });
     expect(seen).toEqual([undefined, 2]);
+  });
+
+  /** A fetch that holds send-reminder requests: `started` resolves once one is sent, `release()` lets them through. */
+  function holdingFetch() {
+    let release!: () => void;
+    let entered!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    const f: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/send-reminder')) {
+        entered();
+        await released;
+      }
+      return fetch(input, init);
+    };
+    return { fetch: f, started, release };
+  }
+
+  it('treats an identical call that is still running as a repeat', async () => {
+    const hold = holdingFetch();
+    const seen: unknown[] = [];
+    const client = newClient({ allowIrreversible: true, fetch: hold.fetch });
+    const id = idOf(await client.call('createTodo', { body: { title: 'x' } }));
+    const sent = server.sentReminders.length;
+    const first = client.call('sendReminder', { params: { todoId: id } }); // e.g. timed out on the agent's side, still running
+    await hold.started;
+    const retry = await client.call('sendReminder', { params: { todoId: id } }).catch((e: Error) => e);
+    expect(retry).toBeInstanceOf(ReplayInProgressError);
+    expect((retry as Error).message).toMatch(/started at \S+ and hasn't finished yet/);
+    hold.release();
+    await first;
+    expect(server.sentReminders.length).toBe(sent + 1);
+    // Finished and journaled: now it's a replay of that entry.
+    await expect(client.call('sendReminder', { params: { todoId: id } })).rejects.toBeInstanceOf(ReplayBlockedError);
+
+    // An approval function is told, and decides.
+    const hold2 = holdingFetch();
+    const asking = newClient({
+      fetch: hold2.fetch,
+      allowIrreversible: (_op, _plan, _input, ctx) => (seen.push(ctx.inProgress ? 'running' : ctx.replayOf ? 'replay' : 'new'), true),
+    });
+    const one = asking.call('sendReminder', { params: { todoId: id } });
+    await hold2.started;
+    const two = asking.call('sendReminder', { params: { todoId: id } });
+    hold2.release();
+    await Promise.all([one, two]);
+    expect(seen).toEqual(['new', 'running']);
+  });
+
+  it('journals an irreversible request that did not finish, so repeating it is caught, even after a restart', async () => {
+    const path = join(dir, 'cut-off.jsonl');
+    const timingOut: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/send-reminder')) throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      return fetch(input, init);
+    };
+    const store = new FileJournalStore(path);
+    const client = await UndoableClient.open({ spec, baseUrl: server.url, allowIrreversible: true, fetch: timingOut, store });
+    const id = idOf(await client.call('createTodo', { body: { title: 'x' } }));
+    const err = await client.call('sendReminder', { params: { todoId: id } }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(RequestCutOffError);
+    expect((err as Error).message).toMatch(/timed out after 30000ms\. sendReminder may or may not have happened: undogen journaled it as #2/);
+    expect((err as RequestCutOffError).entry).toMatchObject({ seq: 2, outcome: 'unknown', inverse: null, response: { status: 0 }, fingerprint: expect.any(String) });
+
+    const sent = server.sentReminders.length;
+    const retry = await client.call('sendReminder', { params: { todoId: id } }).catch((e: Error) => e);
+    expect(retry).toBeInstanceOf(ReplayBlockedError);
+    expect((retry as Error).message).toMatch(/may already have run \(#2 at \S+ didn't finish\)/);
+    expect(server.sentReminders.length).toBe(sent);
+    await expect(client.undo(2)).rejects.toThrow(/cannot be undone: the request did not finish .*whether it happened is unknown/);
+
+    // The agent restarts.
+    const restarted = await UndoableClient.open({ spec, baseUrl: server.url, allowIrreversible: true, store: new FileJournalStore(path) });
+    await expect(restarted.call('sendReminder', { params: { todoId: id } })).rejects.toBeInstanceOf(ReplayBlockedError);
+    expect(server.sentReminders.length).toBe(sent);
+  });
+
+  it('treats a 502 or 504 from a gateway on an irreversible call as "may have happened"', async () => {
+    const gateway: typeof fetch = async (input, init) => (String(input).endsWith('/send-reminder') ? new Response('upstream timed out', { status: 504 }) : fetch(input, init));
+    const client = newClient({ allowIrreversible: true, fetch: gateway });
+    const id = idOf(await client.call('createTodo', { body: { title: 'x' } }));
+    const res = await client.call('sendReminder', { params: { todoId: id } });
+    expect(res.status).toBe(504); // returned as before, now with the entry that guards it
+    expect(res.entry).toMatchObject({ outcome: 'unknown', response: { status: 504 }, inverseError: expect.stringMatching(/HTTP 504 from a gateway/) });
+    await expect(client.call('sendReminder', { params: { todoId: id } })).rejects.toBeInstanceOf(ReplayBlockedError);
+    // Other errors mean the API said no: nothing happened, nothing journaled.
+    const refusing: typeof fetch = async (input, init) => (String(input).endsWith('/send-reminder') ? new Response('{}', { status: 422 }) : fetch(input, init));
+    const other = newClient({ allowIrreversible: true, fetch: refusing });
+    expect((await other.call('sendReminder', { params: { todoId: id } })).entry).toBeUndefined();
+    expect(other.journal).toEqual([]);
+  });
+
+  it("doesn't journal a reversible write that didn't finish (nothing to replay-guard; a retry is journaled as usual)", async () => {
+    const failing: typeof fetch = async (input, init) => (init?.method === 'POST' ? Promise.reject(new Error('socket hang up')) : fetch(input, init));
+    const client = newClient({ fetch: failing });
+    await expect(client.call('createTodo', { body: { title: 'x' } })).rejects.not.toBeInstanceOf(RequestCutOffError);
+    expect(client.journal).toEqual([]);
   });
 });
 

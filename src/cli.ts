@@ -245,17 +245,22 @@ async function main(argv: string[]) {
         const n = entries.filter((x) => x.session === session).length;
         console.log(c.bold(`  session ${session}`) + c.dim(`  ${e.at.replace('T', ' ').slice(0, 16)} UTC · ${n} write${n === 1 ? '' : 's'}`));
       }
-      const color = e.status === 'undone' ? c.dim : e.status === 'active' ? (s: string) => s : c.red;
+      // A call that didn't finish may or may not have happened: say so instead of "active".
+      // 'cut off': sent, didn't finish. 'no result': started, nothing recorded since (still running, or its process stopped).
+      const cutOff = (e.outcome === 'unknown' || e.outcome === 'pending') && e.status !== 'undone';
+      const color = e.status === 'undone' ? c.dim : e.status === 'active' && !cutOff ? (s: string) => s : c.red;
+      const status = (cutOff ? (e.outcome === 'pending' ? 'no result' : 'cut off') : e.status).padEnd(9);
       if (isTool(e)) {
         // Written by `undogen wrap`: a tool call and the tool call that undoes it.
-        const undo = e.inverse ? `${e.inverse.tool} ${JSON.stringify(e.inverse.arguments)}` : `(none${e.inverseError ? `: ${e.inverseError}` : ''})`;
-        console.log(color(`  #${String(e.seq).padEnd(4)} ${e.status.padEnd(9)} ${e.tool.padEnd(28)} ${JSON.stringify(e.arguments).slice(0, 40).padEnd(40)} ↺ ${undo}`));
-        if (e.undoError) console.log(c.dim(`        ${e.undoError}`));
-        continue;
+        const undo = e.inverse ? `${e.inverse.tool} ${JSON.stringify(e.inverse.arguments)}` : `(none${e.inverseError && !cutOff ? `: ${e.inverseError}` : ''})`;
+        console.log(color(`  #${String(e.seq).padEnd(4)} ${status} ${e.tool.padEnd(28)} ${JSON.stringify(e.arguments).slice(0, 40).padEnd(40)} ↺ ${undo}`));
+      } else {
+        const d = describeEntry(e);
+        console.log(color(`  #${String(d.seq).padEnd(4)} ${status} ${d.operationId.padEnd(28)} ${d.request.padEnd(40)} ↺ ${d.undo ?? '(none)'}`));
       }
-      const d = describeEntry(e);
-      console.log(color(`  #${String(d.seq).padEnd(4)} ${d.status.padEnd(9)} ${d.operationId.padEnd(28)} ${d.request.padEnd(40)} ↺ ${d.undo ?? '(none)'}`));
-      if (e.undoError) console.log(c.dim(`        ${e.undoError}`));
+      // For a cut-off call, the reason it can't be undone is the same as why it is cut off: say it once.
+      if (cutOff) console.log(c.dim(`        ${e.inverseError}`));
+      else if (e.undoError) console.log(c.dim(`        ${e.undoError}`));
     }
     return;
   }

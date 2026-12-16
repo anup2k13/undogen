@@ -50,7 +50,15 @@ export const issueTools = [
   { name: 'create_or_update_file', description: 'Write a file.', inputSchema: { type: 'object', properties: { repo: str, path: str, content: str }, required: ['repo', 'path', 'content'] } },
 ];
 
-const newState = () => ({ issues: new Map<number, Issue>(), starred: new Set<string>(), emails: [] as Array<{ to: string; body: string }>, files: new Map<string, string>(), next: 1 });
+const newState = () => ({
+  issues: new Map<number, Issue>(),
+  starred: new Set<string>(),
+  emails: [] as Array<{ to: string; body: string }>,
+  files: new Map<string, string>(),
+  next: 1,
+  /** Awaited by send_email before it sends: lets a test hold a call while it is still running. */
+  beforeSend: undefined as (() => Promise<void>) | undefined,
+});
 
 export function createIssuesServer(state = newState()) {
   const server = new Server({ name: 'issues', version: '1.0.0' }, { capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, prompts: {} }, instructions: 'Issue numbers are per repository.' });
@@ -107,6 +115,7 @@ export function createIssuesServer(state = newState()) {
         state.starred.delete(a.repo);
         return text({ starred: false });
       case 'send_email':
+        await state.beforeSend?.();
         state.emails.push({ to: a.to, body: a.body });
         return text({ sent: true });
       case 'create_or_update_file':

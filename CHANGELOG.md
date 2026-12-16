@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 · 2026-12-16
+
+Repeated irreversible calls are now caught in every way an agent can repeat them: a retry after a timeout, the same call sent twice in parallel, a call cut off or interrupted by a crash, and a second agent writing to the same journal. `undogen wrap` gets the replay guard that `undogen mcp` and the clients already had. Several processes, TypeScript or Python, can now share one journal file.
+
+Behaviour changes: `undo()` with no argument undoes the calling session's latest write rather than the journal's; entry numbers can skip (a refused irreversible call uses one); `undogen mcp` and `undogen wrap` with `--irreversible allow` still ask about exact repeats; a Python `allow_irreversible` function that doesn't take `in_progress` has overlapping duplicates refused.
+
+### Docs
+- [Reading a failed undo in `report.json`](examples/reading-a-failed-undo.md): reproduce the Todo API's lost-comments failure with `verify --report`, then find and read the `deleteTodo` result.
+
+### Safety
+- **Replay guard for `undogen wrap`.** An exact repeat of an irreversible or unknown tool call (same tool and arguments, including one found in a persisted `--journal`) is no longer approved automatically by `--irreversible allow`: the human is asked again, with the earlier call named in the prompt, and a client that can't ask gets `ToolReplayBlockedError`. `undogen mcp` and `UndoableClient` already did this; `wrap` did not. Library: `approve(plan, call, { replayOf, inProgress })` and `ToolEntry.fingerprint`.
+- **Identical calls that overlap.** `wrap`, `UndoableClient`, `undogen mcp` and the Python client also catch a repeat while the first call is still running or waiting for approval (an agent retrying after a timeout, or sending the same call twice in parallel), which a journal-only check misses: `ReplayInProgressError` (`ToolReplayBlockedError` in `wrap`), and `inProgress` / `in_progress` for approval functions. A Python approval function that doesn't take `in_progress` can't be told, so the repeat is refused.
+- **Calls that didn't finish.** An irreversible or unknown call that times out, is cancelled or loses its connection may still have happened. It is now journaled with `outcome: "unknown"` (listed as `cut off`) and throws `RequestCutOffError` / `ToolCutOffError` with the original error as `cause`, so a retry counts as a replay, even after a restart. A `502`/`504` from a gateway on such a call is journaled the same way (the response is still returned). Previously nothing was journaled and the retry went through. A call the server answered with an error, or that was refused, is still not journaled.
+- **Calls interrupted by a crash.** An irreversible or unknown call is journaled as `pending` before it is sent and replaced by its result afterwards, so a call whose process died mid-call is still a replay for the next run (listed as `no result`). Calls that never happened (refused, or answered with an error) are marked `void` and dropped when the journal is read; entry numbers can skip.
+- **Several writers on one journal.** Two processes writing to one journal used to overwrite each other's entries (both numbered from the same point) and miss each other's calls. Now every write holds `<journal>.lock` for a moment (same protocol in TypeScript and Python), reads what others appended and numbers after them, so any mix of TypeScript and Python agents can share a journal. The replay check and the pending entry are written in one turn, so of two processes making the same irreversible call at once, only one makes it. Undo reads others' entries first, so it won't orphan their later writes. `compact()` is safe while others write. Stale locks from dead processes on the same host are taken over; a lock held on another host fails with `JournalLockedError` after a timeout. `JournalStore.update()` lets custom stores opt in.
+- `undo()` with no argument (TypeScript and Python) undoes this session's latest write rather than the journal's, so it can't undo another agent's newer write. A client that wrote nothing still takes the journal's latest.
+- `undogen mcp` no longer tells the agent to restart with `--irreversible allow` when it refused a repeat: that wouldn't help.
+
 ## 0.1.0 · 2026-12-14
 
 First public release. Compile undo operations from OpenAPI or Swagger, verify them against a sandbox, and journal writes through `UndoableClient`. Includes a local OpenAI Agents SDK walkthrough, a CI check for the Todo API and installable Node and Python archives.

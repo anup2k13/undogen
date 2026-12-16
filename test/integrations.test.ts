@@ -24,8 +24,10 @@ beforeAll(async () => {
 });
 afterAll(() => server.close());
 
-async function connect(opts: { elicit?: (msg: string) => { action: 'accept' | 'decline'; content?: Record<string, unknown> }; irreversible?: 'ask' | 'allow' | 'deny' } = {}) {
-  const { server: mcp } = await createMcpServer({ spec, baseUrl: server.url, irreversible: opts.irreversible });
+async function connect(
+  opts: { elicit?: (msg: string) => { action: 'accept' | 'decline'; content?: Record<string, unknown> }; irreversible?: 'ask' | 'allow' | 'deny'; fetch?: typeof fetch } = {},
+) {
+  const { server: mcp } = await createMcpServer({ spec, baseUrl: server.url, irreversible: opts.irreversible, fetch: opts.fetch });
   const client = new Client({ name: 'test', version: '1' }, { capabilities: opts.elicit ? { elicitation: { form: {} } } : {} });
   const asked: string[] = [];
   if (opts.elicit) {
@@ -92,6 +94,56 @@ describe('MCP proxy', () => {
     expect(asked).toHaveLength(2);
     expect(asked[0]).toMatch(/sendReminder: POST \/todos\/t\d+\/send-reminder\. It is irreversible/);
     expect(asked[1]).toMatch(/identical call already ran as #2/);
+  });
+
+  it('with --irreversible allow, still refuses a repeat it cannot ask about, and says why', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    const holding: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/send-reminder')) {
+        entered();
+        await released;
+      }
+      return fetch(input, init);
+    };
+    const { call } = await connect({ irreversible: 'allow', fetch: holding });
+    const id = (await call('createTodo', { body: { title: 'x' } })).body.data.id;
+    const first = call('sendReminder', { todoId: id });
+    await started;
+    const running = await call('sendReminder', { todoId: id });
+    expect(running.body).toMatchObject({ error: 'ReplayInProgressError', inProgress: true });
+    expect(running.body.message).toMatch(/hasn't finished yet.*wait for the first call's result/);
+    expect(running.body.message).not.toMatch(/--irreversible allow/);
+    release();
+    expect((await first).isError).toBe(false);
+    const again = await call('sendReminder', { todoId: id });
+    expect(again.body).toMatchObject({ error: 'ReplayBlockedError', replayOf: 2 });
+    expect(again.body.message).toMatch(/already ran as #2.*tell the user it already ran/);
+  });
+
+  it('flags a call still running in the prompt', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    const holding: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/send-reminder')) {
+        entered();
+        await released;
+      }
+      return fetch(input, init);
+    };
+    const { call, asked } = await connect({ fetch: holding, elicit: () => ({ action: 'accept', content: { approve: true } }) });
+    const id = (await call('createTodo', { body: { title: 'x' } })).body.data.id;
+    const first = call('sendReminder', { todoId: id });
+    await started;
+    const second = call('sendReminder', { todoId: id });
+    await expect.poll(() => asked.length).toBe(2);
+    expect(asked[1]).toMatch(/identical call started at \S+ and hasn't finished yet; this would do it a second time\. Allow it\?$/);
+    release();
+    await Promise.all([first, second]);
   });
 
   it('respects a declined elicitation', async () => {
