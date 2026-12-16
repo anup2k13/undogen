@@ -97,9 +97,9 @@ From a clone, run `npm ci && npm run build` and use `node dist/cli.js` in place 
 You can also install the [GitHub release artifacts](https://github.com/anup2k13/undogen/releases/latest) directly. Download the files and verify them against the SHA256SUMS file first.
 
 ```bash
-npm install ./undogen-0.1.0.tgz
+npm install ./undogen-0.2.0.tgz
 npx --no-install undogen --version
-python -m pip install ./undogen-0.1.0-py3-none-any.whl
+python -m pip install ./undogen-0.2.0-py3-none-any.whl
 ```
 
 </details>

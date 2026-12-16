@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 · 2026-12-16
+
+Repeated irreversible calls are now caught in every way an agent can repeat them: a retry after a timeout, the same call sent twice in parallel, a call cut off or interrupted by a crash, and a second agent writing to the same journal. `undogen wrap` gets the replay guard that `undogen mcp` and the clients already had. Several processes, TypeScript or Python, can now share one journal file.
+
+Behaviour changes: `undo()` with no argument undoes the calling session's latest write rather than the journal's; entry numbers can skip (a refused irreversible call uses one); `undogen mcp` and `undogen wrap` with `--irreversible allow` still ask about exact repeats; a Python `allow_irreversible` function that doesn't take `in_progress` has overlapping duplicates refused.
+
+### Docs
+- [Reading a failed undo in `report.json`](examples/reading-a-failed-undo.md): reproduce the Todo API's lost-comments failure with `verify --report`, then find and read the `deleteTodo` result.
 
 ### Safety
 - **Replay guard for `undogen wrap`.** An exact repeat of an irreversible or unknown tool call (same tool and arguments, including one found in a persisted `--journal`) is no longer approved automatically by `--irreversible allow`: the human is asked again, with the earlier call named in the prompt, and a client that can't ask gets `ToolReplayBlockedError`. `undogen mcp` and `UndoableClient` already did this; `wrap` did not. Library: `approve(plan, call, { replayOf, inProgress })` and `ToolEntry.fingerprint`.
