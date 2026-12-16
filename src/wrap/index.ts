@@ -4,6 +4,7 @@ export {
   ToolSession,
   ToolRefusedError,
   ToolReplayBlockedError,
+  ToolCutOffError,
   ToolUndoError,
   ToolConflictError,
   ToolDependencyError,

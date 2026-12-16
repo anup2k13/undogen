@@ -267,6 +267,8 @@ export function describeEntry(e: JournalEntry) {
     operationId: e.operationId,
     request: `${e.request.method.toUpperCase()} ${e.request.path}`,
     status: e.status,
+    // 'unknown': the request didn't finish, so it may or may not have happened.
+    ...(e.outcome ? { outcome: e.outcome } : {}),
     reversibility: e.plan.reversibility,
     undo: e.inverse ? `${e.inverse.method.toUpperCase()} ${e.inverse.path}` : e.plan.strategy === 'no-side-effects' ? 'nothing to undo' : null,
     ...(e.undoError ? { undoError: e.undoError } : {}),

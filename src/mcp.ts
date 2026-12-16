@@ -1,6 +1,17 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { fillPath, IrreversibleOperationError, UndoableClient, UndoError, type CallInput, type ClientOptions, type IrreversibleContext } from './runtime.js';
+import {
+  fillPath,
+  IrreversibleOperationError,
+  ReplayBlockedError,
+  ReplayInProgressError,
+  RequestCutOffError,
+  UndoableClient,
+  UndoError,
+  type CallInput,
+  type ClientOptions,
+  type IrreversibleContext,
+} from './runtime.js';
 import { toolDefinitions, type ToolOptions } from './tools.js';
 import type { InversePlan, Operation } from './types.js';
 import { VERSION } from './version.js';
@@ -9,7 +20,7 @@ export interface McpServerOptions extends Omit<ClientOptions, 'allowIrreversible
   /**
    * How irreversible (and unknown) calls are approved:
    * - 'ask' (default): ask the human through MCP elicitation; refuse if the client can't ask
-   * - 'allow': allow, except exact repeats of an earlier irreversible call, which are still asked about
+   * - 'allow': allow, except exact repeats of an earlier irreversible call (or of one still running), which are still asked about
    * - 'deny': always refuse
    */
   irreversible?: 'ask' | 'allow' | 'deny';
@@ -58,10 +69,23 @@ export async function createMcpServer(options: McpServerOptions): Promise<{ serv
 
   const approve = async (op: Operation, plan: InversePlan, input: CallInput, ctx: IrreversibleContext): Promise<boolean> => {
     if (mode === 'deny') return false;
-    if (mode === 'allow' && !ctx.replayOf) return true;
-    if (!server.getClientCapabilities()?.elicitation) return false;
+    // Exact repeats are still put to the human: an agent retrying, running calls in parallel or restored from a checkpoint would do it twice.
+    if (mode === 'allow' && !ctx.replayOf && !ctx.inProgress) return true;
+    const refuse = () => {
+      // Say why, so the agent isn't told to switch on --irreversible allow, which wouldn't help.
+      if (ctx.replayOf) throw new ReplayBlockedError(op.id, plan, ctx.replayOf);
+      if (ctx.inProgress) throw new ReplayInProgressError(op.id, plan, ctx.inProgress.at);
+      return false;
+    };
+    if (!server.getClientCapabilities()?.elicitation) return refuse();
     const reason = plan.reasons[0] ?? 'it cannot be undone';
-    const replay = ctx.replayOf ? ` An identical call already ran as #${ctx.replayOf.seq} at ${ctx.replayOf.at}; this would do it again.` : '';
+    const replay = ctx.replayOf
+      ? ctx.replayOf.outcome === 'unknown'
+        ? ` An identical call (#${ctx.replayOf.seq} at ${ctx.replayOf.at}) didn't finish and may already have happened; this could do it again.`
+        : ` An identical call already ran as #${ctx.replayOf.seq} at ${ctx.replayOf.at}; this would do it again.`
+      : ctx.inProgress
+        ? ` An identical call started at ${ctx.inProgress.at} and hasn't finished yet; this would do it a second time.`
+        : '';
     const res = await server.elicitInput({
       mode: 'form',
       message: `The agent wants to call ${op.id}: ${describeCall(op, input)}. It is ${plan.reversibility}: ${reason}.${replay} Allow it?`,
@@ -71,7 +95,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<{ serv
         required: ['approve'],
       },
     });
-    return res.action === 'accept' && res.content?.approve === true;
+    return (res.action === 'accept' && res.content?.approve === true) || refuse();
   };
 
   const client = await UndoableClient.open({ ...options, allowIrreversible: approve, allowReplays: false });
@@ -91,10 +115,28 @@ export async function createMcpServer(options: McpServerOptions): Promise<{ serv
     } catch (err) {
       const e = err as Error;
       let text = e.message;
-      if (err instanceof IrreversibleOperationError && mode === 'ask' && !server.getClientCapabilities()?.elicitation) {
+      const canAsk = !!server.getClientCapabilities()?.elicitation;
+      if ((err instanceof ReplayBlockedError || err instanceof ReplayInProgressError) && mode !== 'deny' && !canAsk) {
+        const next =
+          err instanceof ReplayInProgressError
+            ? "Don't retry it: wait for the first call's result."
+            : err.previous.outcome === 'unknown'
+              ? "Don't retry it; tell the user the first call didn't finish and may already have happened."
+              : "Don't retry it; tell the user it already ran.";
+        text += ` Repeating an irreversible call always needs a human's approval, and this MCP client cannot ask for it. ${next}`;
+      } else if (err instanceof IrreversibleOperationError && mode === 'ask' && !canAsk) {
         text += ' This MCP client cannot ask a human for approval, so undogen refused. Start the server with --irreversible allow to permit these calls.';
       }
-      const extra = err instanceof UndoError ? { entry: err.entry.seq, status: err.entry.status } : {};
+      const extra =
+        err instanceof UndoError
+          ? { entry: err.entry.seq, status: err.entry.status }
+          : err instanceof RequestCutOffError
+            ? { entry: err.entry.seq, outcome: 'unknown' }
+            : err instanceof ReplayBlockedError
+              ? { replayOf: err.previous.seq }
+              : err instanceof ReplayInProgressError
+                ? { inProgress: true }
+                : {};
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: e.name, message: text, ...extra }) }] };
     }
   });

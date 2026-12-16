@@ -26,7 +26,8 @@ async function setup(opts: { irreversible?: 'ask' | 'allow' | 'deny'; elicit?: b
   await upstreamServer.connect(up1);
   const upstream = new Client({ name: 'undogen', version: '1' });
   await upstream.connect(up2);
-  const { server, session } = await createWrapServer({ upstream, irreversible: opts.irreversible, store: opts.journal ? new FileJournalStore<ToolEntry>(opts.journal) : undefined });
+  const store = opts.journal ? new FileJournalStore<ToolEntry>(opts.journal) : undefined;
+  const { server, session } = await createWrapServer({ upstream, irreversible: opts.irreversible, store });
   const agent = new Client({ name: 'agent', version: '1' }, { capabilities: opts.elicit !== undefined ? { elicitation: { form: {} } } : {} });
   if (opts.elicit !== undefined) {
     agent.setRequestHandler(ElicitRequestSchema, async (req) => {
@@ -39,7 +40,7 @@ async function setup(opts: { irreversible?: 'ask' | 'allow' | 'deny'; elicit?: b
   await agent.connect(b);
   const call = async (name: string, args: Record<string, unknown> = {}) => (await agent.callTool({ name, arguments: args })) as CallToolResult;
   const data = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
-  return { agent, state, call, data, session, addTools, upstreamServer };
+  return { agent, state, call, data, session, addTools, upstreamServer, store };
 }
 
 describe('planTools', () => {
@@ -196,6 +197,7 @@ describe('undogen wrap', () => {
     const journal = join(dir, 'wrap-replay.jsonl');
     const first = await setup({ irreversible: 'allow', journal });
     await first.call('send_email', { to: 'a@example.com', body: 'hi' });
+    await first.store!.release(); // the first run ends, as when its process exits
     const restored = await setup({ irreversible: 'allow', journal });
     const r = await restored.call('send_email', { to: 'a@example.com', body: 'hi' });
     expect(restored.data(r)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
@@ -247,28 +249,81 @@ describe('undogen wrap', () => {
     expect(asked.state.emails).toHaveLength(2); // approved: sent twice, as the human chose
   });
 
-  it('forgets a call that failed, threw or was refused, so retrying it is not a repeat', async () => {
-    const { ToolSession, ToolRefusedError } = await import('../src/wrap/session.js');
-    const contexts: unknown[] = [];
-    let outcome: 'error' | 'throw' | 'ok' = 'error';
+  it('journals a call the agent gave up on, so retrying it is caught even though it may have happened', async () => {
+    const a = { to: 'a@example.com', body: 'hi' };
+    const journal = join(dir, 'wrap-cut-off.jsonl');
+    const w = await setup({ irreversible: 'allow', journal });
+    const hold = holdSends(w.state);
+    // The agent's request times out; the cancellation reaches the wrapped server, which may or may not have sent it.
+    await expect(w.agent.callTool({ name: 'send_email', arguments: a }, undefined, { timeout: 50 })).rejects.toThrow(/timed out/i);
+    await expect.poll(() => w.session.journal.length).toBe(1);
+    expect(w.session.journal[0]).toMatchObject({ seq: 1, tool: 'send_email', outcome: 'unknown', status: 'active', fingerprint: expect.any(String) });
+    expect(w.session.journal[0]!.inverseError).toMatch(/did not finish .*whether it happened is unknown/);
+
+    const retry = await w.call('send_email', a);
+    expect(w.data(retry)).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+    expect(w.data(retry).message).toMatch(/may already have run \(#1 at \S+ didn't finish\).*first call didn't finish and may already have happened/);
+    expect(w.data(await w.call('undogen_journal')).entries[0]).toMatchObject({ seq: 1, outcome: 'unknown', undo: null });
+    const undo = await w.call('undogen_undo', { seq: 1 });
+    expect(w.data(undo).message).toMatch(/cannot be undone: the call did not finish/);
+    hold.release();
+
+    // Kept across restarts.
+    await w.store!.release();
+    const restored = await setup({ irreversible: 'allow', journal });
+    expect(restored.data(await restored.call('send_email', a))).toMatchObject({ error: 'ToolReplayBlockedError', replayOf: 1 });
+  });
+
+  it('refuses a second live wrap session on the same journal before calling the wrapped server', async () => {
+    const journal = join(dir, 'wrap-shared.jsonl');
+    const first = await setup({ journal });
+    await first.call('star_repository', { repo: 'a' });
+    const second = await setup({ journal });
+    const r = await second.call('star_repository', { repo: 'b' });
+    expect(second.data(r)).toMatchObject({ error: 'JournalInUseError' });
+    expect(second.data(r).message).toMatch(new RegExp(`in use by session ${first.session.session} .*give each agent its own journal`));
+    expect(second.state.starred.has('b')).toBe(false);
+    expect((await second.call('list_issues', { repo: 'r' })).isError).toBeFalsy(); // reads still pass through
+    await first.store!.release();
+    expect((await second.call('star_repository', { repo: 'b' })).isError).toBeFalsy();
+    await second.store!.release();
+  });
+
+  it('tells the agent a cut-off call may have happened, and under which entry', async () => {
+    const { ToolSession, ToolCutOffError } = await import('../src/wrap/session.js');
     const session = await ToolSession.open({
       plans: planTools(issueTools as McpTool[]),
-      call: async () => {
-        if (outcome === 'throw') throw new Error('request timed out');
-        return outcome === 'error' ? { isError: true, content: [{ type: 'text', text: 'smtp down' }] } : { content: [{ type: 'text', text: '{"sent":true}' }] };
-      },
-      approve: async (_plan, _call, ctx) => (contexts.push(ctx), contexts.length !== 3),
+      call: async () => Promise.reject(new Error('MCP error -32001: Request timed out')),
+      approve: async () => true,
+    });
+    const err = await session.call('send_email', { to: 'a@example.com', body: 'hi' }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(ToolCutOffError);
+    expect((err as Error).message).toBe(
+      'MCP error -32001: Request timed out. send_email may or may not have happened: undogen journaled it as #1, so repeating it will ask first. Check whether it happened before retrying.',
+    );
+    expect(((err as InstanceType<typeof ToolCutOffError>).cause as Error).message).toBe('MCP error -32001: Request timed out');
+    // A reversible write that is cut off has nothing to guard, and is not journaled.
+    await expect(session.call('star_repository', { repo: 'r' })).rejects.toThrow('Request timed out');
+    expect(session.journal).toHaveLength(1);
+  });
+
+  it('forgets a call the server refused, or the human did, so retrying it is not a repeat', async () => {
+    const { ToolSession, ToolRefusedError } = await import('../src/wrap/session.js');
+    const contexts: unknown[] = [];
+    let outcome: 'error' | 'ok' = 'error';
+    const session = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      call: async () => (outcome === 'error' ? { isError: true, content: [{ type: 'text', text: 'smtp down' }] } : { content: [{ type: 'text', text: '{"sent":true}' }] }),
+      approve: async (_plan, _call, ctx) => (contexts.push(ctx), contexts.length !== 2),
     });
     const send = () => session.call('send_email', { to: 'a@example.com', body: 'hi' });
-    expect((await send()).result.isError).toBe(true);
-    outcome = 'throw';
-    await expect(send()).rejects.toThrow('request timed out');
+    expect((await send()).result.isError).toBe(true); // the server said no: nothing happened
     const refused = await send().catch((e: Error) => e);
     expect(refused).toBeInstanceOf(ToolRefusedError);
     expect((refused as Error).name).toBe('ToolRefusedError'); // a plain refusal, not a replay
     outcome = 'ok';
     expect((await send()).entry).toBeDefined();
-    expect(contexts).toEqual([{}, {}, {}, {}]); // no earlier or running identical call, each time
+    expect(contexts).toEqual([{}, {}, {}]); // no earlier or running identical call, each time
   });
 
   it("passes the server's errors through without journaling them", async () => {

@@ -15,12 +15,16 @@ place and Python agents get the same behaviour as the TypeScript client:
 
 from __future__ import annotations
 
+import atexit
 import copy
 from decimal import Decimal
 import hashlib
+import inspect
 import json
 import os
 import re
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -52,11 +56,54 @@ class ReplayBlockedError(IrreversibleOperationError):
     def __init__(self, operation_id: str, plan: dict, previous: dict):
         super().__init__(operation_id, plan)
         self.previous = previous
-        self.args = (
-            f"Refusing to repeat {operation_id}: an identical irreversible call already ran as "
-            f"#{previous['seq']} at {previous['at']}. Approve it with an allow_irreversible function "
-            "(it receives replay_of) or set allow_replays.",
+        earlier = (
+            f"may already have run (#{previous['seq']} at {previous['at']} didn't finish)"
+            if previous.get("outcome") == "unknown"
+            else f"already ran as #{previous['seq']} at {previous['at']}"
         )
+        self.args = (
+            f"Refusing to repeat {operation_id}: an identical irreversible call {earlier}. "
+            "Approve it with an allow_irreversible function (it receives replay_of) or set allow_replays.",
+        )
+
+
+class ReplayInProgressError(IrreversibleOperationError):
+    """An irreversible call identical to one that hasn't finished yet (retried after a timeout, or sent twice in parallel)."""
+
+    def __init__(self, operation_id: str, plan: dict, started_at: str):
+        super().__init__(operation_id, plan)
+        self.started_at = started_at
+        self.args = (
+            f"Refusing to repeat {operation_id}: an identical irreversible call started at {started_at} and hasn't "
+            "finished yet. Approve it with an allow_irreversible function that takes in_progress, or set allow_replays.",
+        )
+
+
+class RequestCutOffError(UndogenError):
+    """An irreversible or unknown request that didn't finish: journaled as ``entry`` (outcome unknown)."""
+
+    def __init__(self, entry: dict, cause: BaseException):
+        super().__init__(
+            f"{cause}. {entry['operationId']} may or may not have happened: undogen journaled it as #{entry['seq']}, "
+            "so repeating it needs approval again. Check whether it happened before retrying."
+        )
+        self.entry = entry
+        self.cause = cause
+
+
+class JournalInUseError(UndogenError):
+    """Another live session is writing to the same journal file."""
+
+    def __init__(self, path: str, holder: dict):
+        super().__init__(
+            f"The journal {path} is in use by session {holder.get('session')} (process {holder.get('pid')} on "
+            f"{holder.get('host')}, since {holder.get('at')}). Two sessions writing to one journal would overwrite each "
+            "other's entries and miss each other's calls: give each agent its own journal, or stop the other one first. "
+            f"If no process is using it any more, delete {path}.lock. (Undoing from another process, as `undogen undo` "
+            "does, doesn't need the journal to be free.)"
+        )
+        self.path = path
+        self.holder = holder
 
 
 class UndoError(UndogenError):
@@ -118,11 +165,102 @@ class MemoryJournalStore:
         self._entries[entry["seq"]] = copy.deepcopy(entry)
 
 
+_held_locks: Dict[str, str] = {}
+_exit_hook_installed = False
+
+
+def _release_held_locks() -> None:
+    for lock_path, mine in list(_held_locks.items()):
+        try:
+            with open(lock_path, encoding="utf-8") as f:
+                if f.read() == mine:
+                    os.unlink(lock_path)
+        except OSError:
+            pass
+    _held_locks.clear()
+
+
+def _alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return True  # can't tell: treat as held
+    if os.name == "nt":
+        return True  # os.kill(pid, 0) would signal the process on Windows, not test it
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists, owned by someone else
+    return True
+
+
 class FileJournalStore:
     """JSON Lines, compatible with the TypeScript FileJournalStore and ``undogen undo --journal``."""
 
     def __init__(self, path: str) -> None:
         self.path = path
+        self._held: Optional[str] = None
+
+    @property
+    def lock_path(self) -> str:
+        return self.path + ".lock"
+
+    def claim(self, session: str) -> None:
+        """Hold the journal for one session until ``release()`` or exit (same lock file as the TypeScript runtime).
+
+        A second live session writing to the same file raises JournalInUseError. A lock left by a process that is no
+        longer running on this host is taken over.
+        """
+        global _exit_hook_installed
+        if self._held is not None:
+            return
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        host = socket.gethostname()
+        mine = json.dumps({"pid": os.getpid(), "host": host, "session": session, "at": _now()}, separators=(",", ":"))
+        for attempt in range(4):
+            try:
+                fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                holder = None
+                try:
+                    with open(self.lock_path, encoding="utf-8") as f:
+                        holder = json.load(f)
+                except (OSError, ValueError):
+                    pass  # being written right now, or unreadable: treat as held
+                stale = bool(holder) and holder.get("host") == host and holder.get("pid") != os.getpid() and not _alive(holder.get("pid"))
+                if stale and attempt < 3:
+                    try:
+                        os.unlink(self.lock_path)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                if holder is None and attempt < 3:
+                    time.sleep(0.02)
+                    continue
+                raise JournalInUseError(self.path, holder or {"pid": 0, "host": "unknown", "session": "unknown", "at": "unknown"})
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(mine)
+            break
+        self._held = mine
+        _held_locks[self.lock_path] = mine
+        if not _exit_hook_installed:
+            _exit_hook_installed = True
+            atexit.register(_release_held_locks)
+
+    def release(self) -> None:
+        """Let another session write to the journal (it is also released when the process exits)."""
+        if self._held is None:
+            return
+        try:
+            with open(self.lock_path, encoding="utf-8") as f:
+                if f.read() == self._held:
+                    os.unlink(self.lock_path)
+        except OSError:
+            pass
+        _held_locks.pop(self.lock_path, None)
+        self._held = None
 
     def load(self) -> List[dict]:
         if not os.path.exists(self.path):
@@ -382,6 +520,9 @@ class UndoableClient:
         self.journal_detail = journal_detail
         self.journal: List[dict] = []
         self._id_map: Dict[str, Dict[str, Scalar]] = {}
+        # Irreversible and unknown calls not finished yet (awaiting approval or running), by fingerprint.
+        self._in_flight: Dict[str, List[dict]] = {}
+        self._in_flight_lock = threading.Lock()
         loaded = self.store.load()
         if any(e.get("kind") == "tool" for e in loaded):
             raise UndogenError("This journal was written by `undogen wrap` (tool calls, not HTTP requests); undo it with `undogen wrap --journal <file> --undo ... -- <server command>`")
@@ -424,22 +565,68 @@ class UndoableClient:
         plan = self.bundle.plans.get(operation_id)
         if plan is None:
             raise UndogenError(f"No undo plan for {operation_id}")
+        # Before anything is written (or a human asked): refuses if another live session writes to the same journal.
+        claim = getattr(self.store, "claim", None)
+        if callable(claim):
+            claim(self.session)
 
-        fingerprint = None
-        if plan["reversibility"] in ("irreversible", "unknown"):
-            # Same JSON as the TypeScript runtime (sorted keys, raw UTF-8), so replays are recognised across runtimes.
-            fingerprint = hashlib.sha256(
-                _stable_js({"operationId": operation_id, "params": params, "query": query, "body": body}).encode()
-            ).hexdigest()[:32]
-            replay_of = next((e for e in self.journal if e.get("fingerprint") == fingerprint), None)
+        if plan["reversibility"] not in ("irreversible", "unknown"):
+            return self._perform(op, plan, operation_id, params, query, body, headers, None)
+
+        # Same JSON as the TypeScript runtime (sorted keys, raw UTF-8), so replays are recognised across runtimes.
+        fingerprint = hashlib.sha256(
+            _stable_js({"operationId": operation_id, "params": params, "query": query, "body": body}).encode()
+        ).hexdigest()[:32]
+        replay_of = next((e for e in self.journal if e.get("fingerprint") == fingerprint), None)
+        # Registered before approval, so two identical calls waiting on a human see each other.
+        mark = {"at": _now()}
+        with self._in_flight_lock:
+            running = self._in_flight.get(fingerprint, [])
+            in_progress = {"at": running[0]["at"]} if running else None
+            self._in_flight[fingerprint] = running + [mark]
+        try:
             if not approved:
                 gate = self.allow_irreversible
-                ok = gate(op, plan, {"params": params, "query": query, "body": body}, replay_of) if callable(gate) else bool(gate)
+                call_input = {"params": params, "query": query, "body": body}
+                if callable(gate):
+                    if _accepts(gate, "in_progress"):
+                        ok = gate(op, plan, call_input, replay_of, in_progress=in_progress)
+                    elif in_progress and not replay_of:
+                        # This approval function can't be told the same call is still running: don't run it twice unasked.
+                        raise ReplayInProgressError(operation_id, plan, in_progress["at"])
+                    else:
+                        ok = gate(op, plan, call_input, replay_of)
+                else:
+                    ok = bool(gate)
                 if not ok:
                     raise IrreversibleOperationError(operation_id, plan)
-                if replay_of and not callable(gate) and not self.allow_replays:
-                    raise ReplayBlockedError(operation_id, plan, replay_of)
+                if not callable(gate) and not self.allow_replays:
+                    if replay_of:
+                        raise ReplayBlockedError(operation_id, plan, replay_of)
+                    if in_progress:
+                        raise ReplayInProgressError(operation_id, plan, in_progress["at"])
+            return self._perform(op, plan, operation_id, params, query, body, headers, fingerprint)
+        finally:
+            # By now a call that happened (or may have) is journaled; one that failed or was refused left nothing to repeat.
+            with self._in_flight_lock:
+                rest = [m for m in self._in_flight.get(fingerprint, []) if m is not mark]
+                if rest:
+                    self._in_flight[fingerprint] = rest
+                else:
+                    self._in_flight.pop(fingerprint, None)
 
+    def _perform(
+        self,
+        op: dict,
+        plan: dict,
+        operation_id: str,
+        params: Dict[str, Scalar],
+        query: Dict[str, Any],
+        body: Any,
+        headers: Optional[Dict[str, str]],
+        fingerprint: Optional[str],
+    ) -> dict:
+        """Make an approved write and journal it with its inverse."""
         sources: Dict[str, Any] = {"params": params, "query": query, "request": body}
         before: Any = None
         captured = False
@@ -466,7 +653,17 @@ class UndoableClient:
                 diff_before = None
 
         path = fill_path(op["path"], params)
-        response = self.request(op["method"], path, query=query, headers=headers, body=body, content_type=op.get("requestContentType"))
+        try:
+            response = self.request(op["method"], path, query=query, headers=headers, body=body, content_type=op.get("requestContentType"))
+        except (UndogenError, OSError) as err:
+            # Timed out or cut off: the API may have acted. Journal it, so repeating it is caught as a replay.
+            if fingerprint:
+                raise RequestCutOffError(self._record_cut_off(op, plan, operation_id, path, params, query, body, fingerprint, err), err) from err
+            raise
+        if fingerprint and response["status"] in (502, 504):
+            # A gateway gave up waiting for the API, which may still have acted: guard it like a request that didn't finish.
+            entry = self._record_cut_off(op, plan, operation_id, path, params, query, body, fingerprint, f"HTTP {response['status']} from a gateway", response)
+            return {**response, "entry": entry}
         if response["status"] >= 400:
             return response
 
@@ -818,6 +1015,37 @@ class UndoableClient:
 
     # -- internals ------------------------------------------------------------
 
+    def _record_cut_off(self, op, plan, operation_id, path, params, query, body, fingerprint, err, response=None) -> dict:
+        """An irreversible or unknown call whose request didn't finish: it may or may not have happened."""
+        self._seq += 1
+        entry: Dict[str, Any] = {
+            "seq": self._seq,
+            "session": self.session,
+            "at": _now(),
+            "operationId": operation_id,
+            "request": {
+                "operationId": operation_id,
+                "method": op["method"],
+                "path": path,
+                "pathTemplate": op["path"],
+                "params": params,
+                "query": query or None,
+                "body": body,
+                "contentType": op.get("requestContentType"),
+            },
+            "response": response or {"status": 0, "data": None, "headers": {}},  # 0: no response arrived
+            "plan": {k: plan[k] for k in ("reversibility", "strategy", "confidence")},
+            "inverse": None,
+            "inverseError": f"the request did not finish ({err}), so whether it happened is unknown",
+            "fingerprint": fingerprint,
+            "outcome": "unknown",
+            "status": "active",
+            "undone": False,
+        }
+        self.journal.append(entry)
+        self._persist(entry)
+        return entry
+
     def _persist(self, entry: dict) -> None:
         """Save to the store; with journal_detail='minimal', without the bodies undo doesn't need."""
         if self.journal_detail != "minimal":
@@ -1103,6 +1331,15 @@ def _changed_state(before: dict, after: dict) -> dict:
 
 
 HASHED = "$undogenSha256"
+
+
+def _accepts(fn: Callable[..., Any], name: str) -> bool:
+    """Whether a callable takes the keyword argument ``name`` (or any keyword)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 def _stable_js(v: Any) -> str:

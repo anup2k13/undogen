@@ -83,6 +83,8 @@ def describe_entry(e: dict) -> dict:
         "reversibility": e["plan"]["reversibility"],
         "undo": f"{inv['method'].upper()} {inv['path']}" if inv else ("nothing to undo" if e["plan"]["strategy"] == "no-side-effects" else None),
     }
+    if e.get("outcome"):
+        out["outcome"] = e["outcome"]  # 'unknown': the request didn't finish, so it may or may not have happened
     if e.get("undoError"):
         out["undoError"] = e["undoError"]
     return out

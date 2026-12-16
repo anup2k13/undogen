@@ -85,8 +85,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 n = sum(1 for x in entries if x.get("session") == session)
                 print(f"  session {session}  {e['at'].replace('T', ' ')[:16]} UTC · {n} write{'' if n == 1 else 's'}")
             d = describe_entry(e)
-            print(f"  #{str(d['seq']).ljust(4)} {d['status'].ljust(9)} {d['operationId'].ljust(28)} {d['request'].ljust(40)} ↺ {d['undo'] or '(none)'}")
-            if e.get("undoError"):
+            # A call that didn't finish may or may not have happened: say so instead of "active".
+            cut_off = e.get("outcome") == "unknown" and e["status"] != "undone"
+            status = "cut off" if cut_off else d["status"]
+            print(f"  #{str(d['seq']).ljust(4)} {status.ljust(9)} {d['operationId'].ljust(28)} {d['request'].ljust(40)} ↺ {d['undo'] or '(none)'}")
+            if cut_off:
+                print(f"        {e['inverseError']}")
+            elif e.get("undoError"):
                 print(f"        {e['undoError']}")
         return 0
 

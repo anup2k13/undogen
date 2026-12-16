@@ -31,7 +31,7 @@ import { maskedJson } from '../mcp.js';
 import type { JournalStore } from '../runtime.js';
 import { VERSION } from '../version.js';
 import { describePlan, planTools, type McpTool, type ToolOverrides, type ToolPlan } from './plans.js';
-import { ToolConflictError, ToolDependencyError, ToolRefusedError, ToolReplayBlockedError, ToolSession, ToolUndoError, type ToolEntry } from './session.js';
+import { ToolConflictError, ToolCutOffError, ToolDependencyError, ToolRefusedError, ToolReplayBlockedError, ToolSession, ToolUndoError, type ToolEntry } from './session.js';
 
 export interface WrapOptions {
   /** A client already connected to the server being wrapped. */
@@ -65,6 +65,7 @@ function describeEntry(e: ToolEntry) {
     tool: e.tool,
     arguments: e.arguments,
     status: e.status,
+    ...(e.outcome ? { outcome: e.outcome } : {}),
     reversibility: e.reversibility,
     undo: e.inverse ? `${e.inverse.tool} ${maskedJson(e.inverse.arguments, 200)}` : null,
     ...(e.inverseError ? { cannotUndo: e.inverseError } : {}),
@@ -127,7 +128,9 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       if (mode === 'allow' && !replayOf && !inProgress) return true;
       if (!server.getClientCapabilities()?.elicitation) return false;
       const replay = replayOf
-        ? ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
+        ? replayOf.outcome === 'unknown'
+          ? ` An identical call (#${replayOf.seq} at ${replayOf.at}) didn't finish and may already have happened; this could do it again.`
+          : ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
         : inProgress
           ? ` An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`
           : '';
@@ -326,24 +329,29 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       let text = e.message;
       const canAsk = !!server.getClientCapabilities()?.elicitation;
       if (err instanceof ToolReplayBlockedError && mode !== 'deny' && !canAsk) {
-        text += err.previous
-          ? " Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. Don't retry it; tell the user it already ran."
-          : " Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. Don't retry it: wait for the first call's result.";
+        const next = !err.previous
+          ? "Don't retry it: wait for the first call's result."
+          : err.previous.outcome === 'unknown'
+            ? "Don't retry it; tell the user the first call didn't finish and may already have happened."
+            : "Don't retry it; tell the user it already ran.";
+        text += ` Repeating an irreversible or unknown call always needs a human's approval, and this MCP client cannot ask for it. ${next}`;
       } else if (err instanceof ToolRefusedError && mode === 'ask' && !canAsk) {
         text += ' This MCP client cannot ask a human for approval, so undogen refused. Start undogen wrap with --irreversible allow to permit these calls.';
       }
       const extra =
-        err instanceof ToolReplayBlockedError
-          ? err.previous
-            ? { replayOf: err.previous.seq }
-            : { inProgress: true }
-          : err instanceof ToolConflictError
-          ? { entry: err.entry.seq, conflicts: err.conflicts }
-          : err instanceof ToolDependencyError
-            ? { entry: err.entry.seq, dependents: err.dependents.map((d) => d.seq) }
-            : err instanceof ToolUndoError
-              ? { entry: err.entry.seq, status: err.entry.status }
-              : {};
+        err instanceof ToolCutOffError
+          ? { entry: err.entry.seq, outcome: 'unknown' }
+          : err instanceof ToolReplayBlockedError
+            ? err.previous
+              ? { replayOf: err.previous.seq }
+              : { inProgress: true }
+            : err instanceof ToolConflictError
+              ? { entry: err.entry.seq, conflicts: err.conflicts }
+              : err instanceof ToolDependencyError
+                ? { entry: err.entry.seq, dependents: err.dependents.map((d) => d.seq) }
+                : err instanceof ToolUndoError
+                  ? { entry: err.entry.seq, status: err.entry.status }
+                  : {};
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: e.name, message: text, ...extra }) }] };
     }
   });

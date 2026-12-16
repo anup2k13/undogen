@@ -45,4 +45,10 @@ tools = to_langchain_tools(client, compact=True)   # large APIs: search / descri
 
 Inspect and roll back journals without Node: `python -m undogen journal --journal …` and `python -m undogen undo undogen.json --base-url … --journal … [--seq N | --after N | --all]`.
 
+Replays and journals work as in the TypeScript client:
+
+- A repeat of an irreversible call that is still running (another thread, or a retry after a timeout) raises `ReplayInProgressError`. An `allow_irreversible` function that takes an `in_progress` keyword argument is asked instead; one that doesn't can't be told, so the repeat is refused rather than run twice.
+- An irreversible request that doesn't finish raises `RequestCutOffError` and is journaled with `outcome: "unknown"`: it may have happened, so a retry counts as a replay, even after a restart. A `502`/`504` from a gateway is journaled the same way, and the response returned as usual.
+- One live session per journal file: the first write claims `<journal>.lock` (shared with the TypeScript runtime), released at exit or with `store.release()`. A second writer gets `JournalInUseError`; reading and undoing from another process still work.
+
 Bodies can be JSON, form-encoded or multipart (pass files as `(filename, bytes, content_type)` tuples).

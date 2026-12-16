@@ -42,6 +42,8 @@ export interface ToolEntry {
   check?: ToolCall & { expected: Record<string, unknown> };
   /** Fingerprint of an irreversible or unknown call (tool and arguments), used to catch accidental replays. */
   fingerprint?: string;
+  /** 'unknown': the call didn't finish (timed out, cancelled, connection lost), so it may or may not have happened. */
+  outcome?: 'unknown';
   status: 'active' | 'undone' | 'failed' | 'conflict';
   undoError?: string;
   undoWarnings?: string[];
@@ -85,9 +87,21 @@ export class ToolRefusedError extends Error {
 export class ToolReplayBlockedError extends ToolRefusedError {
   constructor(plan: ToolPlan, readonly previous?: ToolEntry, readonly inProgress?: { at: string }) {
     super(plan);
-    const earlier = previous ? `already ran as #${previous.seq} at ${previous.at}` : `started at ${inProgress?.at} and hasn't finished yet`;
+    const earlier = !previous
+      ? `started at ${inProgress?.at} and hasn't finished yet`
+      : previous.outcome === 'unknown'
+        ? `may already have run (#${previous.seq} at ${previous.at} didn't finish)`
+        : `already ran as #${previous.seq} at ${previous.at}`;
     this.message = `Refusing to repeat ${plan.tool}: an identical ${plan.reversibility} call ${earlier}, and repeating it was not approved.`;
     this.name = 'ToolReplayBlockedError';
+  }
+}
+
+/** An irreversible or unknown call that didn't finish: journaled as `entry` (outcome unknown), the original error as `cause`. */
+export class ToolCutOffError extends Error {
+  constructor(readonly entry: ToolEntry, readonly cause: Error) {
+    super(`${cause.message}. ${entry.tool} may or may not have happened: undogen journaled it as #${entry.seq}, so repeating it will ask first. Check whether it happened before retrying.`);
+    this.name = 'ToolCutOffError';
   }
 }
 
@@ -211,6 +225,8 @@ export class ToolSession {
   async call(tool: string, args: Record<string, unknown>, options?: RequestOptions): Promise<{ result: CallToolResult; entry?: ToolEntry }> {
     let plan = this.planFor(tool, args);
     if (plan.strategy === 'no-side-effects') return { result: await this.options.call(tool, args, options) };
+    // Before anything is written (or a human asked): refuses if another live session writes to the same journal.
+    await this.store.claim?.(this.session);
     const flag = plan.unsafeFlags?.find((f) => args[f] === true);
     if (flag && plan.reversibility !== 'irreversible') {
       plan = { ...plan, reversibility: 'unknown', reasons: [`with ${flag}: true, ${tool} replaces something its undo can't put back`, ...plan.reasons] };
@@ -262,7 +278,30 @@ export class ToolSession {
     fingerprint: string | undefined,
     options?: RequestOptions,
   ): Promise<{ result: CallToolResult; entry?: ToolEntry }> {
-    const result = await this.options.call(tool, args, options);
+    let result: CallToolResult;
+    try {
+      result = await this.options.call(tool, args, options);
+    } catch (err) {
+      // Timed out, cancelled or cut off: the wrapped server may have acted. Journal it, so repeating it is caught.
+      if (!fingerprint) throw err;
+      const entry: ToolEntry = {
+        kind: 'tool',
+        seq: ++this.seq,
+        session: this.session,
+        at: new Date().toISOString(),
+        tool,
+        arguments: args,
+        reversibility: plan.reversibility,
+        strategy: plan.strategy,
+        inverseError: `the call did not finish (${(err as Error).message}), so whether it happened is unknown`,
+        fingerprint,
+        outcome: 'unknown',
+        status: 'active',
+      };
+      this.journal.push(entry);
+      await this.store.save(entry);
+      throw new ToolCutOffError(entry, err as Error);
+    }
     if (result.isError) return { result }; // nothing happened: nothing to undo
 
     const data = resultData(result);
