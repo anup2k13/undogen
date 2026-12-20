@@ -1,45 +1,350 @@
 name: Release
 
-# Push a tag like v0.3.0 (matching package.json and python/pyproject.toml) to publish.
+# Merging a version bump to main (matching package.json, python/pyproject.toml, and
+# python/undogen/__init__.py) automatically verifies, tags v<version>, publishes to
+# npm (OIDC trusted publishing with provenance) and PyPI (trusted publishing), and
+# creates the GitHub Release with SHA256SUMS.
+# Pushing a v* tag or running workflow_dispatch also works and safely skips targets
+# that were already published.
 on:
   push:
+    branches: [main]
     tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
-  npm:
+  prepare:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm provenance
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      should_release: ${{ steps.check.outputs.should_release }}
+      create_tag: ${{ steps.check.outputs.create_tag }}
+      publish_npm: ${{ steps.check.outputs.publish_npm }}
+      publish_pypi: ${{ steps.check.outputs.publish_pypi }}
+      create_release: ${{ steps.check.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version and publish state
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # Never release from a non-main branch via manual workflow_dispatch.
+          if [ "${GITHUB_REF_TYPE}" = "branch" ] && [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "::error::Refusing to release from branch ${GITHUB_REF_NAME}; merge to main or run from a v* tag."
+            exit 1
+          fi
+
+          # 1. Verify version parity across npm and Python package manifests.
+          versions="$(python3 - <<'PY'
+          import ast, json, pathlib, tomllib
+
+          pkg_data = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
+          pkg_name = pkg_data["name"]
+          pkg_ver = pkg_data["version"]
+          py_ver = tomllib.loads(pathlib.Path("python/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          tree = ast.parse(pathlib.Path("python/undogen/__init__.py").read_text(encoding="utf-8"))
+          init_ver = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_ver = ast.literal_eval(node.value)
+          if not init_ver:
+              raise SystemExit("Could not find __version__ in python/undogen/__init__.py")
+          print(pkg_name, pkg_ver, py_ver, init_ver)
+          PY
+          )"
+          read -r pkg_name pkg_ver py_ver init_ver <<< "${versions}"
+
+          if [ "${pkg_ver}" != "${py_ver}" ] || [ "${pkg_ver}" != "${init_ver}" ]; then
+            echo "::error::Version mismatch: package.json=${pkg_ver}, python/pyproject.toml=${py_ver}, python/undogen/__init__.py=${init_ver}"
+            exit 1
+          fi
+
+          if ! [[ "${pkg_ver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version format: ${pkg_ver}"
+            exit 1
+          fi
+
+          ver="${pkg_ver}"
+          tag="v${ver}"
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package version ${tag}"
+            exit 1
+          fi
+
+          # 2. Check whether git tag already exists on origin (annotated or lightweight).
+          tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}^{}" | awk '{print $1}')"
+          if [ -z "${tag_sha}" ]; then
+            tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')"
+          fi
+          tag_exists="false"
+          if [ -n "${tag_sha}" ]; then
+            tag_exists="true"
+          fi
+
+          # Regular non-release merges to main (version already tagged) exit cleanly.
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "branch" ] && [ "${tag_exists}" = "true" ]; then
+            echo "Tag ${tag} already exists (${tag_sha}); skipping release on non-release push to ${GITHUB_REF_NAME}."
+            {
+              echo "should_release=false"
+              echo "create_tag=false"
+              echo "publish_npm=false"
+              echo "publish_pypi=false"
+              echo "create_release=false"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Refuse to publish a different commit under an existing version tag.
+          if [ "${tag_exists}" = "true" ] && [ "${tag_sha}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Tag ${tag} already points to ${tag_sha}, not ${GITHUB_SHA}. Bump the version or re-run on tag ${tag}."
+            exit 1
+          fi
+
+          # 3. Check live publish status per target so retries are idempotent.
+          npm_status="$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/${pkg_name}/${ver}")"
+          case "${npm_status}" in
+            200) publish_npm="false" ;;
+            404) publish_npm="true" ;;
+            *) echo "::error::Unexpected HTTP ${npm_status} checking npm for ${pkg_name}@${ver}"; exit 1 ;;
+          esac
+
+          pypi_status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${pkg_name}/${ver}/json")"
+          case "${pypi_status}" in
+            200) publish_pypi="false" ;;
+            404) publish_pypi="true" ;;
+            *) echo "::error::Unexpected HTTP ${pypi_status} checking PyPI for ${pkg_name}==${ver}"; exit 1 ;;
+          esac
+
+          gh_status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}")"
+          case "${gh_status}" in
+            200) create_release="false" ;;
+            404) create_release="true" ;;
+            *) echo "::error::Unexpected HTTP ${gh_status} checking GitHub Release ${tag}"; exit 1 ;;
+          esac
+
+          create_tag="false"
+          if [ "${tag_exists}" = "false" ]; then
+            create_tag="true"
+          fi
+
+          should_release="false"
+          if [ "${create_tag}" = "true" ] || [ "${publish_npm}" = "true" ] || [ "${publish_pypi}" = "true" ] || [ "${create_release}" = "true" ]; then
+            should_release="true"
+          fi
+
+          echo "Release plan for ${tag}: should_release=${should_release} create_tag=${create_tag} publish_npm=${publish_npm} publish_pypi=${publish_pypi} create_release=${create_release}"
+          {
+            echo "should_release=${should_release}"
+            echo "create_tag=${create_tag}"
+            echo "publish_npm=${publish_npm}"
+            echo "publish_pypi=${publish_pypi}"
+            echo "create_release=${create_release}"
+          } >> "${GITHUB_OUTPUT}"
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - run: npm ci
-      - name: Tag matches package.json
-        run: test "v$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME}"
+      - run: npm run typecheck
       - run: npm test
+      - run: pip install -e "python[test]" build
+      - run: pytest -q python
       - run: bash scripts/release-check.sh
-      - run: npm publish --provenance --access public
+      - name: Build release distributions
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist/npm release-dist/pypi
+          npm run build
+          npm pack --pack-destination release-dist/npm
+          python -m build --outdir release-dist/pypi python
+          test -f "release-dist/npm/undogen-${VERSION}.tgz"
+          test "$(ls release-dist/pypi/undogen-*-py3-none-any.whl | wc -l)" -eq 1
+          test "$(ls release-dist/pypi/undogen-*.tar.gz | wc -l)" -eq 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist/
+          retention-days: 5
+
+  tag:
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.create_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create and push release tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          existing="$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+          if [ -z "${existing}" ]; then
+            existing="$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}')"
+          fi
+          if [ -n "${existing}" ]; then
+            if [ "${existing}" = "${GITHUB_SHA}" ]; then
+              echo "Tag ${TAG} already exists at ${GITHUB_SHA}."
+              exit 0
+            fi
+            echo "::error::Tag ${TAG} already exists at ${existing}, expected ${GITHUB_SHA}."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${VERSION}"
+          git push origin "refs/tags/${TAG}"
+
+  npm:
+    needs: [prepare, verify, tag]
+    if: >-
+      always() &&
+      needs.prepare.outputs.publish_npm == 'true' &&
+      needs.verify.result == 'success' &&
+      (needs.tag.result == 'success' || needs.tag.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC) & provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # bundles npm 11.5.1+ required for npm trusted publishing (OIDC)
+          # Omit registry-url: setup-node's registry-url writes _authToken=${NODE_AUTH_TOKEN}
+          # into .npmrc, which prevents npm's OIDC trusted-publisher fallback.
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist
+      - name: Publish to npm
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          node -v
+          npm -v
+          if [ -n "${NPM_TOKEN}" ]; then
+            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
+          fi
+          unset NPM_TOKEN NODE_AUTH_TOKEN
+          publish_args=(--provenance --access public)
+          if [[ "${VERSION}" == *-* ]]; then
+            publish_args+=(--tag next)
+          fi
+          npm publish "release-dist/npm/undogen-${VERSION}.tgz" "${publish_args[@]}"
 
   pypi:
+    needs: [prepare, verify, tag]
+    if: >-
+      always() &&
+      needs.prepare.outputs.publish_pypi == 'true' &&
+      needs.verify.result == 'success' &&
+      (needs.tag.result == 'success' || needs.tag.result == 'skipped')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write # PyPI trusted publishing
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/download-artifact@v4
         with:
-          python-version: '3.13'
-      - name: Tag matches pyproject.toml
-        run: test "v$(python -c 'import tomllib;print(tomllib.load(open("python/pyproject.toml","rb"))["project"]["version"])')" = "${GITHUB_REF_NAME}"
-      - run: pip install build && python -m build python
+          name: release-dist
+          path: release-dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: python/dist
+          packages-dir: release-dist/pypi
+
+  github-release:
+    needs: [prepare, verify, tag, npm, pypi]
+    if: >-
+      always() &&
+      needs.prepare.outputs.create_release == 'true' &&
+      needs.verify.result == 'success' &&
+      (needs.tag.result == 'success' || needs.tag.result == 'skipped') &&
+      (needs.npm.result == 'success' || needs.npm.result == 'skipped') &&
+      (needs.pypi.result == 'success' || needs.pypi.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release-dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp release-dist/npm/*.tgz release-assets/
+          cp release-dist/pypi/*.whl release-dist/pypi/*.tar.gz release-assets/
+          (
+            cd release-assets
+            sha256sum undogen-*.tgz undogen-*.whl undogen-*.tar.gz > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          python3 - "${VERSION}" <<'PY' > release-notes.md
+          import pathlib, re, sys
+
+          ver = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"^##\s+" + re.escape(ver) + r"(?:\s|·|$).*?\n(.*?)(?=^##\s|\Z)",
+              re.M | re.S,
+          )
+          match = pattern.search(text)
+          if match:
+              body = match.group(1).strip()
+              if body:
+                  print(body)
+          PY
+
+          release_args=(--title "${TAG}" --verify-tag)
+          if [[ "${VERSION}" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          if [ -s release-notes.md ]; then
+            gh release create "${TAG}" release-assets/* "${release_args[@]}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-assets/* "${release_args[@]}" --generate-notes
+          fi

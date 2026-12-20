@@ -46,4 +46,4 @@ The TypeScript and Python runtimes share the journal format, so a session starte
 
 ## Releasing
 
-Bump the version in `package.json` and `python/pyproject.toml`, add the changes to `CHANGELOG.md`, and push a `v<version>` tag. The release workflow runs the tests and `scripts/release-check.sh`, then publishes to npm (with provenance) and PyPI (trusted publishing).
+Bump the version in `package.json`, `python/pyproject.toml`, and `python/undogen/__init__.py`, add the changes to `CHANGELOG.md`, and merge to `main`. The `Release` workflow detects the untagged version, runs the full TypeScript/Python test suites and `scripts/release-check.sh`, tags `v<version>`, publishes to npm (OIDC trusted publishing with provenance) and PyPI (trusted publishing), and creates the GitHub Release with `SHA256SUMS`. Pushing a `v<version>` tag or running `workflow_dispatch` also works and safely skips targets that are already published.
