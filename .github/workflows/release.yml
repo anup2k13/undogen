@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching package.json and python/pyproject.toml) to publish.
+# Push a tag like v0.3.0 (matching package.json and python/pyproject.toml) to publish.
 on:
   push:
     tags: ['v*']

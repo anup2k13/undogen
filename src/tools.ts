@@ -1,3 +1,4 @@
+import { redactPathForDisplay } from './redact.js';
 import type { HttpResult, JournalEntry, UndoableClient, UndoOptions } from './runtime.js';
 import type { InversePlan, Operation, RequestTemplate, Schema } from './types.js';
 
@@ -253,24 +254,64 @@ function compactTools(client: UndoableClient, perOperation: ToolDefinition[]): T
         required: ['operation'],
       },
       annotations: { title: 'Call an operation', destructiveHint: true, openWorldHint: true },
-      async execute(args) {
-        return find(args.operation).execute((args.input ?? {}) as Record<string, unknown>);
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_call', true);
+        if (Object.prototype.hasOwnProperty.call(args, 'input') && args.input !== undefined) {
+          assertObjectArgs(args.input, 'undogen_call.input');
+        }
+        return find(String(args.operation ?? '')).execute((args.input ?? {}) as Record<string, unknown>);
       },
     },
   ];
 }
 
-/** Summarise a journal entry for an agent: what ran and what undo would do. */
+/** Strict validation for undo/control tool arguments at the executable tool boundary (protects MCP & direct SDK callers). */
+function assertObjectArgs(args: unknown, toolName: string, allowOmitted = false): Record<string, unknown> {
+  if (args === undefined && allowOmitted) return {};
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    throw new Error(`Arguments for ${toolName} must be a JSON object`);
+  }
+  return args as Record<string, unknown>;
+}
+
+function assertAllowedKeys(args: Record<string, unknown>, allowed: ReadonlySet<string>, toolName: string): void {
+  const unknown = Object.keys(args).filter((k) => !allowed.has(k));
+  if (unknown.length) {
+    throw new Error(`Unknown argument(s) for ${toolName}: ${unknown.join(', ')}`);
+  }
+}
+
+function parseOptionalSafeInt(args: Record<string, unknown>, key: string, min: number): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === undefined) return undefined;
+  const v = args[key];
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) {
+    throw new Error(`"${key}" must be a safe integer >= ${min} (got ${v === null ? 'null' : JSON.stringify(v)})`);
+  }
+  return v;
+}
+
+function parseOptionalBool(args: Record<string, unknown>, key: string): boolean {
+  if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === undefined) return false;
+  const v = args[key];
+  if (typeof v !== 'boolean') {
+    throw new Error(`"${key}" must be a boolean (got ${v === null ? 'null' : JSON.stringify(v)})`);
+  }
+  return v;
+}
+
+/** Summarise a journal entry for an agent: what ran and what undo would do (with secret path parameters redacted). */
 export function describeEntry(e: JournalEntry) {
+  const safeReqPath = redactPathForDisplay(e.request.path, e.request.pathTemplate, e.request.params);
+  const safeInvPath = e.inverse ? redactPathForDisplay(e.inverse.path, e.inverse.pathTemplate, e.inverse.params) : null;
   return {
     seq: e.seq,
     operationId: e.operationId,
-    request: `${e.request.method.toUpperCase()} ${e.request.path}`,
+    request: `${e.request.method.toUpperCase()} ${safeReqPath}`,
     status: e.status,
     // 'unknown': the request didn't finish, so it may or may not have happened.
     ...(e.outcome ? { outcome: e.outcome } : {}),
     reversibility: e.plan.reversibility,
-    undo: e.inverse ? `${e.inverse.method.toUpperCase()} ${e.inverse.path}` : e.plan.strategy === 'no-side-effects' ? 'nothing to undo' : null,
+    undo: e.inverse ? `${e.inverse.method.toUpperCase()} ${safeInvPath}` : e.plan.strategy === 'no-side-effects' ? 'nothing to undo' : null,
     ...(e.undoError ? { undoError: e.undoError } : {}),
     ...(e.undoWarnings?.length ? { undoWarnings: e.undoWarnings } : {}),
   };
@@ -321,7 +362,10 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
   if (options.undoTools === false) return tools;
 
   // Agents act on their own session only, cascades included.
-  const undoOptions = (args: Record<string, unknown>): UndoOptions => ({ force: args.force === true, cascade: args.cascade === true, cascadeWithin: client.session });
+  const UNDO_KEYS = new Set(['seq', 'force', 'cascade']);
+  const UNDO_ALL_KEYS = new Set(['to', 'force']);
+  const PREVIEW_KEYS = new Set(['tool']);
+  const EMPTY_KEYS = new Set<string>();
   tools.push(
     {
       name: 'undogen_undo',
@@ -337,11 +381,15 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
         },
       },
       annotations: { title: 'Undo a write', destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      async execute(args) {
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_undo', true);
+        assertAllowedKeys(args, UNDO_KEYS, 'undogen_undo');
+        const seq = parseOptionalSafeInt(args, 'seq', 1);
+        const force = parseOptionalBool(args, 'force');
+        const cascade = parseOptionalBool(args, 'cascade');
         await client.ready(); // a persisted journal may still be loading
         // Agents act on their own session only: a persisted journal also holds earlier sessions' writes.
         const mine = client.journal.filter((e) => e.session === client.session);
-        const seq = typeof args.seq === 'number' ? args.seq : undefined;
         const entry = seq !== undefined ? mine.find((e) => e.seq === seq) : [...mine].reverse().find((e) => e.status !== 'undone');
         if (!entry) {
           const other = seq !== undefined ? client.journal.find((e) => e.seq === seq) : undefined;
@@ -353,7 +401,8 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
                 : 'Nothing to undo in this session',
           );
         }
-        const res = await client.undo(entry, undoOptions(args));
+        const undoOpts: UndoOptions = { force, cascade, cascadeWithin: client.session };
+        const res = await client.undo(entry, undoOpts);
         return { status: res.status, ...(entry ? { journal: describeEntry(entry) } : {}) };
       },
     },
@@ -369,9 +418,12 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
         },
       },
       annotations: { title: 'Undo all writes', destructiveHint: true, idempotentHint: true, openWorldHint: true },
-      async execute(args) {
-        const after = typeof args.to === 'number' ? args.to : undefined;
-        const { undone, failed } = await client.undoAll({ force: args.force === true, after, session: client.session });
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_undo_all', true);
+        assertAllowedKeys(args, UNDO_ALL_KEYS, 'undogen_undo_all');
+        const after = parseOptionalSafeInt(args, 'to', 0);
+        const force = parseOptionalBool(args, 'force');
+        const { undone, failed } = await client.undoAll({ force, after, session: client.session });
         return { undone: undone.map(describeEntry), failed: failed.map((f) => ({ ...describeEntry(f.entry), error: f.error.message })) };
       },
     },
@@ -381,7 +433,9 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
         'Mark this point before starting a task. If the task goes wrong, undogen_undo_all with { to: checkpoint } rolls back only what was done since.',
       inputSchema: { type: 'object', properties: {} },
       annotations: { title: 'Checkpoint', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-      async execute() {
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_checkpoint', true);
+        assertAllowedKeys(args, EMPTY_KEYS, 'undogen_checkpoint');
         return { checkpoint: await client.checkpoint() };
       },
     },
@@ -395,8 +449,11 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
         required: ['tool'],
       },
       annotations: { title: 'Preview undo', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-      async execute(args) {
-        const wanted = String(args.tool ?? '');
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_preview', true);
+        assertAllowedKeys(args, PREVIEW_KEYS, 'undogen_preview');
+        if (typeof args.tool !== 'string' || !args.tool) throw new Error('"tool" must be a non-empty string');
+        const wanted = args.tool;
         const t = perOperation.find((x) => x.name === wanted || x.operationId === wanted);
         const op = t?.operationId ? client.operation(t.operationId) : client.operation(wanted);
         if (!op) throw new Error(`Unknown tool or operation "${wanted}"`);
@@ -424,7 +481,9 @@ export function toolDefinitions(client: UndoableClient, operations: Operation[],
       description: 'List the writes made in this session, whether each can be undone, and how.',
       inputSchema: { type: 'object', properties: {} },
       annotations: { title: 'Journal', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-      async execute() {
+      async execute(rawArgs) {
+        const args = assertObjectArgs(rawArgs, 'undogen_journal', true);
+        assertAllowedKeys(args, EMPTY_KEYS, 'undogen_journal');
         await client.ready();
         return { entries: client.journal.filter((e) => e.session === client.session).map(describeEntry) };
       },

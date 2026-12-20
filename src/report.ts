@@ -1,5 +1,5 @@
 import type { Analysis, InversePlan, RequestTemplate, Reversibility } from './types.js';
-import type { Outcome, VerifyReport } from './verify.js';
+import type { OperationResult, Outcome, VerifyReport } from './verify.js';
 
 const useColor = !process.env.NO_COLOR && (!!process.env.FORCE_COLOR || process.stdout.isTTY);
 const paint = (code: number) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
@@ -221,22 +221,57 @@ export function toSarif(report: VerifyReport, specUri: string, specText?: string
 const SECRET_KEY = /token|secret|password|passwd|api[-_]?key|authorization|cookie|session|credential|private[-_]?key/i;
 
 /** Mask a value, keeping only its type and length. */
-function mask(v: unknown): unknown {
+function mask(v: unknown, seen = new WeakSet<object>()): unknown {
   if (v === null || v === undefined || typeof v === 'boolean') return v;
   if (typeof v === 'string') return `‹redacted string(${v.length})›`;
   if (typeof v === 'number') return '‹redacted number›';
-  if (Array.isArray(v)) return v.map(mask);
-  if (typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mask(x)]));
+  if (typeof v === 'object') {
+    if (seen.has(v) || typeof (v as { toJSON?: unknown }).toJSON === 'function') return '‹redacted›';
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) return v.map((x) => mask(x, seen));
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, mask(x, seen)]));
+    } finally {
+      seen.delete(v);
+    }
+  }
   return '‹redacted›';
 }
 
-/** Mask values under secret-looking keys (with `all`, every value), at any depth. */
-function scrubValue(v: unknown, path: string, all: boolean): unknown {
-  const last = path.split(/[.[\]]/).filter(Boolean).at(-1) ?? '';
-  if (SECRET_KEY.test(last) || all) return mask(v);
-  if (Array.isArray(v)) return v.map((x, i) => scrubValue(x, `${path}[${i}]`, all));
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubValue(x, `${path}.${k}`, all)]));
+/** Mask values under secret-looking keys (with `all`, every value), at any depth (including `toJSON()` outputs). */
+function scrubValue(v: unknown, path: string, all: boolean, seen = new WeakSet<object>()): unknown {
+  const segments = path.split(/[.[\]]/).filter(Boolean);
+  if (all || segments.some((seg) => SECRET_KEY.test(seg))) return mask(v, seen);
+  if (v && typeof v === 'object') {
+    if (seen.has(v)) return '‹circular›';
+    seen.add(v);
+    try {
+      // Only preserve genuine unmodified built-in Date instances with standard Date.prototype.toJSON
+      // and Date.prototype.toISOString (since Date.prototype.toJSON delegates to this.toISOString());
+      // any subclass or instance overriding either must go through recursive redaction.
+      if (
+        v instanceof Date &&
+        Object.getPrototypeOf(v) === Date.prototype &&
+        v.toJSON === Date.prototype.toJSON &&
+        v.toISOString === Date.prototype.toISOString
+      ) {
+        return v;
+      }
+      if (typeof (v as { toJSON?: unknown }).toJSON === 'function') {
+        return scrubValue((v as { toJSON: () => unknown }).toJSON(), path, all, seen);
+      }
+      if (Array.isArray(v)) return v.map((x, i) => scrubValue(x, `${path}[${i}]`, all, seen));
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubValue(x, `${path}.${k}`, all, seen)]));
+    } finally {
+      seen.delete(v);
+    }
+  }
   return v;
+}
+
+/** Mask values under secret-looking keys at any depth (including nested objects and arrays). */
+export function maskSecrets(value: unknown): unknown {
+  return scrubValue(value, '', false);
 }
 
 /** Where the JSON value opening at `start` closes (string-aware), or -1 if the text ends first. */
@@ -308,6 +343,21 @@ function scrubText(text: string, all: boolean): string {
   return out;
 }
 
+/** Redact a single verification OperationResult (used for both terminal output and report files). */
+export function redactResult(r: OperationResult, options: { all?: boolean } = {}): OperationResult {
+  const scrub = (v: unknown, path: string) => scrubValue(v, path, !!options.all);
+  return {
+    ...r,
+    detail: scrubText(r.detail, !!options.all),
+    ...(r.conflictCheck ? { conflictCheck: { ...r.conflictCheck, detail: scrubText(r.conflictCheck.detail, !!options.all) } } : {}),
+    diffs: r.diffs.map((d) => ({
+      ...d,
+      before: d.path === 'status' ? d.before : scrub(d.before, d.path),
+      after: d.path === 'status' ? d.after : scrub(d.after, d.path),
+    })),
+  };
+}
+
 /**
  * Remove sensitive data from a report before it is stored or shared.
  * Values under secret-looking keys are always masked; with `all`, every
@@ -315,7 +365,6 @@ function scrubText(text: string, all: boolean): string {
  * credentials in the base URL are dropped.
  */
 export function redactReport(report: VerifyReport, options: { all?: boolean } = {}): VerifyReport {
-  const scrub = (v: unknown, path: string) => scrubValue(v, path, !!options.all);
   let baseUrl = report.baseUrl;
   try {
     const u = new URL(report.baseUrl);
@@ -329,17 +378,7 @@ export function redactReport(report: VerifyReport, options: { all?: boolean } = 
   return {
     ...report,
     baseUrl,
-    results: report.results.map((r) => ({
-      ...r,
-      // Details can quote response bodies (e.g. a 400 error): scrub them too.
-      detail: scrubText(r.detail, !!options.all),
-      ...(r.conflictCheck ? { conflictCheck: { ...r.conflictCheck, detail: scrubText(r.conflictCheck.detail, !!options.all) } } : {}),
-      diffs: r.diffs.map((d) => ({
-        ...d,
-        before: d.path === 'status' ? d.before : scrub(d.before, d.path),
-        after: d.path === 'status' ? d.after : scrub(d.after, d.path),
-      })),
-    })),
+    results: report.results.map((r) => redactResult(r, options)),
   };
 }
 

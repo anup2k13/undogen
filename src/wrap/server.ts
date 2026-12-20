@@ -27,11 +27,13 @@ import {
   type ServerNotification,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { maskedJson } from '../mcp.js';
+import { collectSecretStrings, redactConflicts, redactFreeText, redactSecrets } from '../redact.js';
 import type { JournalStore } from '../runtime.js';
 import { VERSION } from '../version.js';
 import { describePlan, planTools, type McpTool, type ToolOverrides, type ToolPlan } from './plans.js';
 import { ToolConflictError, ToolCutOffError, ToolDependencyError, ToolRefusedError, ToolReplayBlockedError, ToolSession, ToolUndoError, type ToolEntry } from './session.js';
+
+export { redactSecrets };
 
 export interface WrapOptions {
   /** A client already connected to the server being wrapped. */
@@ -59,15 +61,20 @@ export async function listAllTools(client: Client): Promise<Tool[]> {
   return tools;
 }
 
+function maskedWrapJson(value: unknown, max = 400): string {
+  const masked = JSON.stringify(redactSecrets(value)) ?? 'undefined';
+  return masked.length > max ? `${masked.slice(0, max)}…` : masked;
+}
+
 function describeEntry(e: ToolEntry) {
   return {
     seq: e.seq,
     tool: e.tool,
-    arguments: e.arguments,
+    arguments: redactSecrets(e.arguments),
     status: e.status,
     ...(e.outcome ? { outcome: e.outcome } : {}),
     reversibility: e.reversibility,
-    undo: e.inverse ? `${e.inverse.tool} ${maskedJson(e.inverse.arguments, 200)}` : null,
+    undo: e.inverse ? `${e.inverse.tool} ${maskedWrapJson(e.inverse.arguments, 200)}` : null,
     ...(e.inverseError ? { cannotUndo: e.inverseError } : {}),
     ...(e.undoError ? { undoError: e.undoError } : {}),
     ...(e.undoWarnings?.length ? { warnings: e.undoWarnings } : {}),
@@ -122,29 +129,42 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
     call: async (name, args, opts) => (await options.upstream.callTool({ name, arguments: args }, undefined, opts)) as CallToolResult,
     plans,
     store: options.store,
-    approve: async (plan, call, { replayOf, inProgress }) => {
+    approve: async (plan, call, { replayOf, inProgress, signal }) => {
       if (mode === 'deny') return false;
       // Exact repeats are still put to the human: an agent retrying, running calls in parallel or restored from a checkpoint would do it twice.
       if (mode === 'allow' && !replayOf && !inProgress) return true;
       if (!server.getClientCapabilities()?.elicitation) return false;
-      const replay = replayOf
-        ? replayOf.outcome === 'unknown'
-          ? ` An identical call (#${replayOf.seq} at ${replayOf.at}) didn't finish and may already have happened; this could do it again.`
-          : replayOf.outcome === 'pending'
-            ? ` An identical call (#${replayOf.seq}, started at ${replayOf.at}) has no result recorded yet: it may still be running, or its process stopped; this could do it again.`
-          : ` An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`
-        : inProgress
-          ? ` An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`
-          : '';
-      const res = await server.elicitInput({
-        mode: 'form',
-        message: `The agent wants to call ${call.tool} ${maskedJson(call.arguments)}. It is ${plan.reversibility}: ${plan.reasons[0]}.${replay} Allow it?`,
-        requestedSchema: {
-          type: 'object',
-          properties: { approve: { type: 'boolean', title: 'Allow this call', description: 'undogen cannot undo it' } },
-          required: ['approve'],
+      const throwIfAborted = () => {
+        if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Request cancelled');
+      };
+      throwIfAborted();
+      const notices: string[] = [];
+      if (inProgress) {
+        notices.push(`An identical call started at ${inProgress.at} and hasn't finished yet; this would do it a second time.`);
+      }
+      if (replayOf) {
+        notices.push(
+          replayOf.outcome === 'unknown'
+            ? `An identical call (#${replayOf.seq} at ${replayOf.at}) didn't finish and may already have happened; this could do it again.`
+            : replayOf.outcome === 'pending'
+              ? `An identical call (#${replayOf.seq}, started at ${replayOf.at}) has no result recorded yet: it may still be running, or its process stopped; this could do it again.`
+              : `An identical call already ran as #${replayOf.seq} at ${replayOf.at}; this would do it again.`,
+        );
+      }
+      const replay = notices.length ? ` ${notices.join(' ')}` : '';
+      const res = await server.elicitInput(
+        {
+          mode: 'form',
+          message: `The agent wants to call ${call.tool} ${maskedWrapJson(call.arguments)}. It is ${plan.reversibility}: ${plan.reasons[0]}.${replay} Allow it?`,
+          requestedSchema: {
+            type: 'object',
+            properties: { approve: { type: 'boolean', title: 'Allow this call', description: 'undogen cannot undo it' } },
+            required: ['approve'],
+          },
         },
-      });
+        signal ? { signal } : undefined,
+      );
+      throwIfAborted();
       return res.action === 'accept' && res.content?.approve === true;
     },
   });
@@ -267,11 +287,32 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
 
   server.setRequestHandler(CallToolRequestSchema, async (req, extra): Promise<CallToolResult> => {
     const name = req.params.name;
-    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    const rawArgs = req.params.arguments;
+    if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: 'Error', message: 'Tool arguments must be a JSON object' }) }] };
+    }
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
     try {
       switch (name) {
         case 'undogen_undo': {
-          const seq = typeof args.seq === 'number' ? args.seq : undefined;
+          const allowedKeys = new Set(['seq', 'force', 'cascade']);
+          const unknownKeys = Object.keys(args).filter((k) => !allowedKeys.has(k));
+          if (unknownKeys.length) throw new Error(`Unknown argument(s) for undogen_undo: ${unknownKeys.join(', ')}`);
+          if (
+            Object.prototype.hasOwnProperty.call(args, 'seq') &&
+            args.seq !== undefined &&
+            (typeof args.seq !== 'number' || !Number.isSafeInteger(args.seq) || args.seq < 1)
+          ) {
+            throw new Error('"seq" must be a positive safe integer');
+          }
+          if (Object.prototype.hasOwnProperty.call(args, 'force') && args.force !== undefined && typeof args.force !== 'boolean') {
+            throw new Error('"force" must be a boolean');
+          }
+          if (Object.prototype.hasOwnProperty.call(args, 'cascade') && args.cascade !== undefined && typeof args.cascade !== 'boolean') {
+            throw new Error('"cascade" must be a boolean');
+          }
+          await session.refresh();
+          const seq = args.seq as number | undefined;
           const entry = seq !== undefined ? mine().find((e) => e.seq === seq) : [...mine()].reverse().find((e) => e.status !== 'undone');
           if (!entry) {
             const other = seq !== undefined ? session.journal.find((e) => e.seq === seq) : undefined;
@@ -284,34 +325,75 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
             );
           }
           const undone: ToolEntry[] = [];
-          await session.undo(entry, { force: args.force === true, cascade: args.cascade === true, cascadeWithin: session.session, undone });
-          const also = undone.filter((e) => e !== entry);
-          return json({ undone: describeEntry(entry), ...(also.length ? { alsoUndone: also.map(describeEntry) } : {}) });
+          const undoneEntry = await session.undo(entry, { force: args.force === true, cascade: args.cascade === true, cascadeWithin: session.session, undone });
+          const also = undone.filter((e) => e !== undoneEntry);
+          return json({ undone: describeEntry(undoneEntry), ...(also.length ? { alsoUndone: also.map(describeEntry) } : {}) });
         }
         case 'undogen_undo_all': {
+          const allowedKeys = new Set(['to', 'force', 'cascade']);
+          const unknownKeys = Object.keys(args).filter((k) => !allowedKeys.has(k));
+          if (unknownKeys.length) throw new Error(`Unknown argument(s) for undogen_undo_all: ${unknownKeys.join(', ')}`);
+          if (
+            Object.prototype.hasOwnProperty.call(args, 'to') &&
+            args.to !== undefined &&
+            (typeof args.to !== 'number' || !Number.isSafeInteger(args.to) || args.to < 0)
+          ) {
+            throw new Error('"to" must be a non-negative safe integer checkpoint');
+          }
+          if (Object.prototype.hasOwnProperty.call(args, 'force') && args.force !== undefined && typeof args.force !== 'boolean') {
+            throw new Error('"force" must be a boolean');
+          }
+          if (Object.prototype.hasOwnProperty.call(args, 'cascade') && args.cascade !== undefined && typeof args.cascade !== 'boolean') {
+            throw new Error('"cascade" must be a boolean');
+          }
           const { undone, failed } = await session.undoAll({
             force: args.force === true,
             cascade: args.cascade === true,
-            after: typeof args.to === 'number' ? args.to : undefined,
+            after: args.to as number | undefined,
             session: session.session,
           });
-          return json({ undone: undone.map(describeEntry), failed: failed.map((f) => ({ ...describeEntry(f.entry), error: f.error.message })) });
+          return json({
+            undone: undone.map(describeEntry),
+            failed: failed.map((f) => ({
+              ...describeEntry(f.entry),
+              error: redactFreeText(f.error.message, collectSecretStrings(f.entry)),
+            })),
+          });
         }
-        case 'undogen_journal':
+        case 'undogen_journal': {
+          const unknownKeys = Object.keys(args);
+          if (unknownKeys.length) throw new Error(`Unknown argument(s) for undogen_journal: ${unknownKeys.join(', ')}`);
+          await session.refresh();
           return json({ entries: mine().map(describeEntry) });
-        case 'undogen_checkpoint':
+        }
+        case 'undogen_checkpoint': {
+          const unknownKeys = Object.keys(args);
+          if (unknownKeys.length) throw new Error(`Unknown argument(s) for undogen_checkpoint: ${unknownKeys.join(', ')}`);
           return json({ checkpoint: session.checkpoint() });
+        }
         case 'undogen_preview': {
-          if (!plansOf.has(String(args.tool))) throw new Error(`No tool named ${String(args.tool)}`);
-          const plan = session.planFor(String(args.tool), (args.arguments ?? {}) as Record<string, unknown>);
+          const allowedKeys = new Set(['tool', 'arguments']);
+          const unknownKeys = Object.keys(args).filter((k) => !allowedKeys.has(k));
+          if (unknownKeys.length) throw new Error(`Unknown argument(s) for undogen_preview: ${unknownKeys.join(', ')}`);
+          if (typeof args.tool !== 'string' || !plansOf.has(args.tool)) throw new Error(`No tool named ${String(args.tool)}`);
+          if (args.arguments !== undefined && (typeof args.arguments !== 'object' || args.arguments === null || Array.isArray(args.arguments))) {
+            throw new Error('"arguments" must be a JSON object');
+          }
+          const plan = session.planFor(args.tool, (args.arguments ?? {}) as Record<string, unknown>);
           return json({
             tool: plan.tool,
             ...(plan.dispatch ? { [plan.dispatch.arg]: plan.dispatch.value } : {}),
             reversibility: plan.reversibility,
             strategy: plan.strategy,
             undo: plan.inverse?.tool ?? null,
-            // Fixed arguments of the undo call: for a multi-action tool, which action undoes this one.
-            ...(plan.inverse ? { undoWith: Object.fromEntries(Object.entries(plan.inverse.arguments).flatMap(([k, src]) => ('value' in src ? [[k, src.value]] : []))) } : {}),
+            // Fixed arguments of the undo call (secret-redacted): for a multi-action tool, which action undoes this one.
+            ...(plan.inverse
+              ? {
+                  undoWith: redactSecrets(
+                    Object.fromEntries(Object.entries(plan.inverse.arguments).flatMap(([k, src]) => ('value' in src ? [[k, src.value]] : []))),
+                  ),
+                }
+              : {}),
             needsApproval: plan.reversibility === 'irreversible' || plan.reversibility === 'unknown',
             reasons: plan.reasons,
             caveats: plan.caveats,
@@ -328,7 +410,11 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
       return { ...result, content: [...(result.content ?? []), { type: 'text', text: note }] };
     } catch (err) {
       const e = err as Error;
-      let text = e.message;
+      const errSecrets = collectSecretStrings(args);
+      if (err instanceof ToolUndoError || err instanceof ToolConflictError || err instanceof ToolCutOffError || err instanceof ToolDependencyError) {
+        for (const s of collectSecretStrings(err.entry)) errSecrets.add(s);
+      }
+      let text = redactFreeText(e.message, errSecrets);
       const canAsk = !!server.getClientCapabilities()?.elicitation;
       if (err instanceof ToolReplayBlockedError && mode !== 'deny' && !canAsk) {
         const next = !err.previous
@@ -348,7 +434,7 @@ export async function createWrapServer(options: WrapOptions): Promise<{ server: 
               ? { replayOf: err.previous.seq }
               : { inProgress: true }
             : err instanceof ToolConflictError
-              ? { entry: err.entry.seq, conflicts: err.conflicts }
+              ? { entry: err.entry.seq, conflicts: redactConflicts(err.conflicts) }
               : err instanceof ToolDependencyError
                 ? { entry: err.entry.seq, dependents: err.dependents.map((d) => d.seq) }
                 : err instanceof ToolUndoError

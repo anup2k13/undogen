@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0 · 2026-12-20
+
+Journal operations for production runs (dry-run undo planning, resolving cut-off/pending entries, and safe pruning), a native stdlib-only `AsyncUndoableClient` for Python, and cross-runtime hardening across `undogen wrap`, shared-journal locking, replay fingerprints, and secret redaction.
+
+Behaviour changes: `undogen wrap` now gates mutating SQL/diff/reset tools (such as `write_query`, `run_query`, `apply_diff`, and `clear_list`) instead of treating them as read-only; `--dry-run` on unsupported subcommands (`wrap --undo`, `verify`) exits with code `2` instead of running silently; upgrade TypeScript and Python writers sharing a journal file together when moving to journal format version 2 (`$undogenMeta`, persistent `undoClaim`/`pendingOwner`).
+
+### Journal operations (TypeScript & Python)
+- **Dry-run undo planning:** `client.planUndo()` / `client.plan_undo()`, `undogen undo --dry-run [--json]`, and `python -m undogen undo --dry-run [--json]` compute the full ordered undo plan (including cascades, conflicts, blocked dependents, and no-op checks) without sending any mutating requests or modifying the journal. New exported types: `UndoPlan`, `UndoPlanStep`, `UndoPlanStatus`, `PlanUndoOptions`.
+- **Resolve ambiguous entries:** `client.resolveEntry()` / `client.resolve_entry()`, `undogen journal --resolve N --as confirmed|void|undone [--note TEXT] [--json]`, and `python -m undogen journal --resolve …` let operators explicitly close `pending` or `unknown` (cut-off) entries after verifying side effects out of band. New exported types: `EntryResolution`, `ResolutionKind`.
+- **Safe journal pruning:** `store.prune()`, `undogen journal --prune [--older-than DUR] [--keep-last N] [--include-irreversible] [--dry-run] [--json]`, and `python -m undogen journal --prune …` drop old settled history while preserving active entries, unresolved `pending`/`unknown` entries, and (by default) irreversible replay guards. Exports `parseDurationMs` / `parse_duration_seconds`, `PruneOptions`, and `PruneResult`.
+
+### Python async client
+- **`AsyncUndoableClient`** (stdlib-only `asyncio`, Python 3.9+): native async `open()`, `call()`, `undo()`, `undo_all()`, `undo_to()`, `plan_undo()`, `resolve_entry()`, `prune()`, and `checkpoint()`, sharing the same journal format, locking protocol, replay checks, and conflict detection as `UndoableClient`. Supports both `async def` and synchronous custom `transport` callables with safe cancellation settlement.
+- Async OpenAI Agents adapter (`to_openai_agents_tools`) works directly with `AsyncUndoableClient` as well as `UndoableClient`.
+
+### Safety & hardening
+- **`undogen wrap` classification, overrides & verification:** Mutating SQL/diff/reset tools (`write_query`, `sql_query`, `run_query`, `apply_diff`, `clear_list`, etc.) are no longer misclassified as `no-side-effects`; truthy coerced `unsafeFlags` (`"true"`, `1`) are enforced consistently across read authorization, session calls, and verification; override `result.*`/`before.*` bindings are validated against declared `outputSchema`s; read-only probe/snapshot paths cannot execute mutating tools; cross-session undo claims prevent concurrent double-undos in wrapped sessions.
+- **Shared-journal locking & crash-safe undo claims:** Hardened lock acquisition, host/PID stale-lock takeover, trailing partial-line recovery, and persistent cross-process undo claims across TypeScript and Python (`FileJournalStore`, `UndoableClient`, `AsyncUndoableClient`). Lost-claim `UndoError` carries `provisionalIdMap` / `provisional_id_map` when parent recreation already succeeded before ownership was lost.
+- **Cross-runtime replay fingerprint parity:** Unified canonical JSON fingerprinting between TypeScript and Python (including numeric edge cases and key ordering) with backward-compatible matching for pre-0.3.0 journals.
+- **Secret redaction across CLIs, journals & reports:** Centralized secret redaction (`src/redact.ts`, `python/undogen/redact.py`) scrubs secret parameters, headers, bodies, URLs, and error strings in `--redact` journal views, dry-run plans, verification reports, and CLI output without over-redacting unrelated fields or journal session labels.
+- **Verifier & CLI hardening:** Fixed HTTP verifier and `undogen diff` edge cases, strict integer flag parsing, `--dry-run` rejection on unsupported commands (`wrap --undo`, `verify`), and portable path handling.
+
+### Docs, examples & contributor hygiene
+- New runnable examples: [`examples/python/concurrent_conflict.py`](examples/python/concurrent_conflict.py) and [`examples/todo-archive-side-effect/`](examples/todo-archive-side-effect/README.md), plus updated [`examples/README.md`](examples/README.md) and pinned [`examples/github-workflow/undogen.yml`](examples/github-workflow/undogen.yml).
+- Refreshed public API benchmarks in [`docs/benchmarks.md`](docs/benchmarks.md).
+- Added [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), `.github/ISSUE_TEMPLATE/` forms, and `.github/pull_request_template.md`.
+
 ## 0.2.0 · 2026-12-16
 
 Repeated irreversible calls are now caught in every way an agent can repeat them: a retry after a timeout, the same call sent twice in parallel, a call cut off or interrupted by a crash, and a second agent writing to the same journal. `undogen wrap` gets the replay guard that `undogen mcp` and the clients already had. Several processes, TypeScript or Python, can now share one journal file.

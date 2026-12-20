@@ -1,15 +1,39 @@
 /** `undogen wrap [options] -- <command> [args...]` (experimental). */
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { redactFieldValue } from '../redact.js';
 import { c } from '../report.js';
 import { FileJournalStore } from '../runtime.js';
 import { VERSION } from '../version.js';
-import { describePlan, planTools, type McpTool, type ToolOverrides } from './plans.js';
-import { createWrapServer, listAllTools } from './server.js';
+import { describePlan, planTools, type McpTool, type ToolCallTemplate, type ToolOverrides, type ToolPlan } from './plans.js';
+import { createWrapServer, listAllTools, redactSecrets } from './server.js';
 import { ToolSession, type ToolEntry } from './session.js';
+
+function redactTemplate(tpl?: ToolCallTemplate): ToolCallTemplate | undefined {
+  if (!tpl) return undefined;
+  return {
+    tool: tpl.tool,
+    arguments: Object.fromEntries(
+      Object.entries(tpl.arguments).map(([k, src]) => [
+        k,
+        'value' in src ? { value: redactFieldValue(k, src.value) } : src,
+      ]),
+    ),
+  };
+}
+
+function redactPlansForOutput(plans: ToolPlan[]): ToolPlan[] {
+  return plans.map((p) => ({
+    ...p,
+    ...(p.inverse ? { inverse: redactTemplate(p.inverse) } : {}),
+    ...(p.snapshot ? { snapshot: redactTemplate(p.snapshot) } : {}),
+    ...(p.check ? { check: redactTemplate(p.check) } : {}),
+  }));
+}
 
 export interface WrapFlags {
   /** Fixtures file: prove the plans against the (sandbox) server instead of serving. */
@@ -30,6 +54,7 @@ export interface WrapFlags {
   session?: string;
   force?: boolean;
   cascade?: boolean;
+  dryRun?: boolean;
 }
 
 export class WrapUsageError extends Error {}
@@ -94,18 +119,80 @@ async function connectUpstream(command: string[], flags: WrapFlags): Promise<{ u
 }
 
 export async function runWrap(flags: WrapFlags, command: string[]): Promise<number> {
+  if (flags.dryRun) throw new WrapUsageError('--dry-run is not supported for wrap (no upstream calls were made)');
   if (flags.session !== undefined && !flags.session.trim()) throw new WrapUsageError('--session needs a session id (see undogen journal)');
   const mode = flags.irreversible ?? 'ask';
   if (!['ask', 'allow', 'deny'].includes(mode)) throw new WrapUsageError('--irreversible must be ask, allow or deny');
+
+  // Validate mutually exclusive wrap modes & mode-specific flags BEFORE reading overrides or connecting upstream.
+  const activeModes = [
+    flags.analyze ? '--analyze' : null,
+    flags.verify ? '--verify' : null,
+    flags.undo ? '--undo' : null,
+  ].filter((x): x is string => x !== null);
+  if (activeModes.length > 1) {
+    throw new WrapUsageError(`${activeModes[0]} cannot be combined with ${activeModes.slice(1).join(', ')}`);
+  }
+  const hasUndoSelectors =
+    flags.seq !== undefined || !!flags.all || flags.after !== undefined || flags.session !== undefined || !!flags.force || !!flags.cascade;
+  if (!flags.undo && hasUndoSelectors) {
+    throw new WrapUsageError('--seq, --all, --after, --session, --force, and --cascade require --undo');
+  }
+  if (flags.json && !flags.analyze && !flags.verify) {
+    throw new WrapUsageError('--json on wrap requires --analyze or --verify');
+  }
+  if (flags.irreversible !== undefined && (flags.analyze || flags.verify || flags.undo)) {
+    throw new WrapUsageError('--irreversible is only supported in wrap proxy mode (not with --analyze, --verify, or --undo)');
+  }
+  if (flags.analyze && flags.journal) {
+    throw new WrapUsageError('--analyze does not use --journal');
+  }
+  if (flags.verify) {
+    for (const [flag, set] of [['--analyze', flags.analyze], ['--undo', flags.undo], ['--journal', flags.journal], ['--irreversible', flags.irreversible]] as const) {
+      if (set) throw new WrapUsageError(`--verify doesn't use ${flag}: it calls nothing irreversible or unknown and undoes everything it does`);
+    }
+  }
+  let parsedSeq: number | undefined;
+  let parsedAfter: number | undefined;
+  if (flags.undo) {
+    if (!flags.journal) throw new WrapUsageError('wrap --undo needs --journal <file>');
+    const selectors = [flags.seq !== undefined, !!flags.all, flags.after !== undefined, flags.session !== undefined].filter(Boolean).length;
+    if (selectors > 1) throw new WrapUsageError('use one of --seq, --all, --after and --session');
+    if (selectors === 0) throw new WrapUsageError('wrap --undo needs --seq, --all, --after or --session');
+    if (flags.seq !== undefined) {
+      const trimmed = flags.seq.trim();
+      const seq = /^[1-9]\d*$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (!Number.isSafeInteger(seq) || seq < 1) throw new WrapUsageError('--seq must be a positive safe integer');
+      parsedSeq = seq;
+    }
+    if (flags.after !== undefined) {
+      const trimmed = flags.after.trim();
+      const after = /^(?:0|[1-9]\d*)$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+      if (!Number.isSafeInteger(after) || after < 0) throw new WrapUsageError('--after must be a non-negative safe integer');
+      parsedAfter = after;
+    }
+    if (!existsSync(flags.journal)) throw new WrapUsageError(`No journal at ${flags.journal}`);
+  }
+
+  let preloadedFixtures: import('./verify.js').WrapFixtures | undefined;
+  if (flags.verify) {
+    const fixtures = JSON.parse(await readFile(flags.verify, 'utf8')) as import('./verify.js').WrapFixtures;
+    const isCall = (c: unknown) => !!c && typeof c === 'object' && typeof (c as { tool?: unknown }).tool === 'string';
+    const shape = `${flags.verify} should look like { "probe": { "tool": …, "arguments": {…} }, "setup": [ … ], "steps": [{ "tool": …, "arguments": {…} }] }`;
+    if (!fixtures || typeof fixtures !== 'object' || !Array.isArray(fixtures.steps) || !fixtures.steps.every(isCall)) throw new WrapUsageError(shape);
+    if (fixtures.setup !== undefined && !(Array.isArray(fixtures.setup) && fixtures.setup.every(isCall))) throw new WrapUsageError(shape);
+    if (fixtures.probe !== undefined && ![fixtures.probe].flat().every(isCall)) throw new WrapUsageError(shape);
+    preloadedFixtures = fixtures;
+  }
+
   const overrides = flags.overrides ? (JSON.parse(await readFile(flags.overrides, 'utf8')) as ToolOverrides) : undefined;
-  if (flags.undo && !flags.journal) throw new WrapUsageError('wrap --undo needs --journal <file>');
   const { upstream, http, label } = await connectUpstream(command, flags);
 
   try {
     if (flags.analyze) {
       const plans = planTools((await listAllTools(upstream)) as McpTool[], overrides);
       if (flags.json) {
-        console.log(JSON.stringify(plans, null, 2));
+        console.log(JSON.stringify(redactPlansForOutput(plans), null, 2));
         return 0;
       }
       const name = (p: (typeof plans)[number]) => (p.dispatch ? `${p.tool} ${p.dispatch.arg}=${p.dispatch.value}` : p.tool);
@@ -123,15 +210,7 @@ export async function runWrap(flags: WrapFlags, command: string[]): Promise<numb
 
     if (flags.verify) {
       const { verifyTools } = await import('./verify.js');
-      for (const [flag, set] of [['--analyze', flags.analyze], ['--undo', flags.undo], ['--journal', flags.journal], ['--irreversible', flags.irreversible]] as const) {
-        if (set) throw new WrapUsageError(`--verify doesn't use ${flag}: it calls nothing irreversible or unknown and undoes everything it does`);
-      }
-      const fixtures = JSON.parse(await readFile(flags.verify, 'utf8')) as import('./verify.js').WrapFixtures;
-      const isCall = (c: unknown) => !!c && typeof c === 'object' && typeof (c as { tool?: unknown }).tool === 'string';
-      const shape = `${flags.verify} should look like { "probe": { "tool": …, "arguments": {…} }, "setup": [ … ], "steps": [{ "tool": …, "arguments": {…} }] }`;
-      if (!fixtures || typeof fixtures !== 'object' || !Array.isArray(fixtures.steps) || !fixtures.steps.every(isCall)) throw new WrapUsageError(shape);
-      if (fixtures.setup !== undefined && !(Array.isArray(fixtures.setup) && fixtures.setup.every(isCall))) throw new WrapUsageError(shape);
-      if (fixtures.probe !== undefined && ![fixtures.probe].flat().every(isCall)) throw new WrapUsageError(shape);
+      const fixtures = preloadedFixtures!;
       const icons = { verified: c.green('✓'), compensated: c.yellow('≈'), failed: c.red('✗'), inconclusive: c.yellow('?'), gated: c.magenta('⛔'), error: c.red('!') } as const;
       const report = await verifyTools({
         call: async (name, args) => (await upstream.callTool({ name, arguments: args })) as never,
@@ -160,27 +239,20 @@ export async function runWrap(flags: WrapFlags, command: string[]): Promise<numb
         plans: planTools(tools, overrides),
         store: new FileJournalStore<ToolEntry>(flags.journal!),
       });
-      const selectors = [flags.seq !== undefined, !!flags.all, flags.after !== undefined, flags.session !== undefined].filter(Boolean).length;
-      if (selectors > 1) throw new WrapUsageError('use one of --seq, --all, --after and --session');
       if (flags.session && !session.journal.some((e) => e.session === flags.session)) throw new WrapUsageError(`No entries for session ${flags.session} in ${flags.journal}`);
       let failedAny = false;
-      const show = (e: ToolEntry) => console.log(c.green(`  ↺ #${e.seq} ${e.tool}  ${e.inverse?.tool ?? ''} ${JSON.stringify(e.inverse?.arguments ?? {})}`));
-      if (flags.seq !== undefined) {
-        const seq = Number(flags.seq);
-        if (!Number.isInteger(seq)) throw new WrapUsageError('--seq must be a number');
+      const show = (e: ToolEntry) => console.log(c.green(`  ↺ #${e.seq} ${e.tool}  ${e.inverse?.tool ?? ''} ${JSON.stringify(redactSecrets(e.inverse?.arguments ?? {}))}`));
+      if (parsedSeq !== undefined) {
         const undone: ToolEntry[] = [];
         try {
-          await session.undo(seq, { force: flags.force, cascade: flags.cascade, undone });
+          await session.undo(parsedSeq, { force: flags.force, cascade: flags.cascade, undone });
         } catch (err) {
           console.log(c.red(`  ✗ ${(err as Error).message}`));
           failedAny = true;
         }
         undone.forEach(show); // the entry, and anything a cascade undid first
       } else {
-        const after = flags.after !== undefined ? Number(flags.after) : undefined;
-        if (after !== undefined && !Number.isInteger(after)) throw new WrapUsageError('--after must be a number');
-        if (!flags.all && after === undefined && !flags.session) throw new WrapUsageError('wrap --undo needs --seq, --all, --after or --session');
-        const { undone, failed } = await session.undoAll({ force: flags.force, cascade: flags.cascade, after, session: flags.session });
+        const { undone, failed } = await session.undoAll({ force: flags.force, cascade: flags.cascade, after: parsedAfter, session: flags.session });
         undone.forEach(show);
         for (const f of failed) console.log(c.red(`  ✗ #${f.entry.seq} ${f.entry.tool}: ${f.error.message}`));
         if (!undone.length && !failed.length) console.log('  nothing to undo');
@@ -199,7 +271,9 @@ export async function runWrap(flags: WrapFlags, command: string[]): Promise<numb
     console.error(`undogen wrap: serving ${upstream.getServerVersion()?.name ?? label} (${tools.length} tools) with undo over stdio`);
     // Stop when either side goes away: the client closing our stdin (the MCP stdio shutdown), a signal, the wrapped
     // server exiting, or a hosted server dropping our session (every later call would fail).
+    let onDone!: () => void;
     await new Promise<void>((resolve) => {
+      onDone = resolve;
       server.onclose = resolve;
       upstream.onclose = resolve;
       upstream.onerror = (err) => {
@@ -213,10 +287,17 @@ export async function runWrap(flags: WrapFlags, command: string[]): Promise<numb
       process.once('SIGTERM', resolve);
       process.once('SIGINT', resolve);
     });
+    process.stdin.off('end', onDone);
+    process.stdin.off('close', onDone);
+    process.off('SIGTERM', onDone);
+    process.off('SIGINT', onDone);
+    server.onclose = undefined;
+    upstream.onclose = undefined;
     await server.close().catch(() => undefined);
     await http?.terminateSession().catch(() => undefined); // a hosted server can drop our session now, not at expiry
     await upstream.close().catch(() => undefined); // stops the wrapped server's process
-    process.exit(0);
+    process.stdin.pause();
+    return 0;
   } finally {
     await upstream.close().catch(() => undefined);
   }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadSpec, parseSpec, UndoableClient } from '../src/index.js';
-import { describeCall } from '../src/mcp.js';
+import { describeCall, maskedJson } from '../src/mcp.js';
 import { refusedRef } from '../src/spec.js';
 import { toolDefinitions } from '../src/tools.js';
 
@@ -106,5 +106,22 @@ describe('approval prompts show the concrete call', () => {
     );
     expect(describeCall(op, { params: { owner: 'acme', repo: '..' } })).toMatch(/must not be/);
     expect(describeCall(op, { params: { owner: 'a', repo: 'b' }, body: { text: 'x'.repeat(1000) } }).length).toBeLessThan(450);
+  });
+
+  it('recursively masks object and array values under secret-looking keys', () => {
+    const out = maskedJson({
+      credentials: { user: 'alice', pass: 'hunter2', nested: { flag: true } },
+      tokens: ['tok_1', 'tok_2'],
+      public: 'visible',
+    });
+    expect(out).not.toContain('alice');
+    expect(out).not.toContain('hunter2');
+    expect(out).not.toContain('tok_1');
+    expect(out).not.toContain('tok_2');
+    expect(JSON.parse(out)).toEqual({
+      credentials: { user: '‹hidden›', pass: '‹hidden›', nested: { flag: '‹hidden›' } },
+      tokens: ['‹hidden›', '‹hidden›'],
+      public: 'visible',
+    });
   });
 });

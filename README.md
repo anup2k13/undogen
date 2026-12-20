@@ -97,9 +97,9 @@ From a clone, run `npm ci && npm run build` and use `node dist/cli.js` in place 
 You can also install the [GitHub release artifacts](https://github.com/anup2k13/undogen/releases/latest) directly. Download the files and verify them against the SHA256SUMS file first.
 
 ```bash
-npm install ./undogen-0.2.0.tgz
+npm install ./undogen-0.3.0.tgz
 npx --no-install undogen --version
-python -m pip install ./undogen-0.2.0-py3-none-any.whl
+python -m pip install ./undogen-0.3.0-py3-none-any.whl
 ```
 
 </details>
@@ -144,7 +144,7 @@ For each write operation, `verify`:
 - **never executes** operations classified as irreversible;
 - **deletes everything it created** afterwards (`--keep` to inspect it).
 
-The exit code is `1` when any inverse fails (`--strict`: or is inconclusive), so it works as a CI gate. `--report` writes `report.json`, `report.md`, a self-contained `report.html`, and a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge) (`badge.json`); `--junit` and `--sarif` write JUnit XML and SARIF 2.1.0 for CI test views and code scanning. Values under secret-looking keys are always masked in reports; `--redact` masks everything.
+The exit code is `1` when any inverse fails or errors (`--strict`: or is inconclusive), so it works as a CI gate. `--report` writes `report.json`, `report.md`, a self-contained `report.html`, and a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge) (`badge.json`); `--junit` and `--sarif` write JUnit XML and SARIF 2.1.0 for CI test views and code scanning. Values under secret-looking keys are always masked in terminal output and reports; `--redact` masks everything.
 
 On a shared sandbox, `--scoped-only` snapshots only routes scoped to the resources verify created, so other people's activity can't fail the run.
 
@@ -185,7 +185,8 @@ await client.undoAll();  // saga-style rollback of every write in the journal, n
 await client.undoAll({ session: client.session }); // ...or only this process's writes, with a persisted journal
 
 const cp = await client.checkpoint();   // before a task...
-await client.undoTo(cp);                // ...roll back only what the task did
+await client.undoTo(cp);                // ...roll back only this session's writes since `cp`
+const preview = await client.planUndoAll({ after: cp }); // strictly read-only dry-run (GET checks only)
 ```
 
 Undo is careful about the world having moved on:
@@ -218,14 +219,23 @@ Each entry stores the *concrete* inverse request, resolved at call time. The jou
 
 ```bash
 npx undogen journal --journal .undogen/journal.jsonl
+npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --seq 4 --dry-run
 npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --seq 4
 npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --all
 npx undogen undo openapi.yaml --base-url https://api.example.com --journal .undogen/journal.jsonl --session 8d626b94
+npx undogen journal --journal .undogen/journal.jsonl --resolve 4 --as confirmed --note "verified in inbox"
+npx undogen journal --journal .undogen/journal.jsonl --prune --older-than 7d --keep-last 50 --dry-run
 ```
 
 `undogen journal` lists entries under one heading per session (each client or MCP server run is a session); `--session <id>` rolls back everything one agent run did and nothing else: with `--cascade`, a write another session built on refuses the undo rather than being undone too. `python -m undogen` takes the same flags. Calls that didn't finish are listed as `cut off`, and calls with no result recorded (still running, or their process died) as `no result`.
 
-**Several agents can share a journal file**, in any mix of TypeScript and Python processes. Every write holds `<journal>.lock` for a moment, reads what the others appended since, and numbers its entry after theirs. A replay check happens in the same turn as writing the pending entry. So when two processes make the same irreversible call at the same moment, one makes it and the other gets `ReplayBlockedError`. Undo first reads what others appended, so it refuses to orphan another process's later write. `undo()` with no argument undoes this session's latest write, not another agent's. A lock left by a crashed process on the same host is taken over; a writer waits up to 10 s (`new FileJournalStore(path, { lockTimeoutMs })`) for a lock held on another host, then fails with `JournalLockedError`. `undogen journal --compact` is safe while others write. Custom stores opt in by implementing `update()`; without it, one process writes at a time.
+- **Dry-run undo (`planUndo` / `planUndoAll` / `undo --dry-run [--json]`):** strictly read-only (only `GET` conflict checks, never mutates the API or journal, and works on read-only files/directories without creating lock files). Simulates `PATCH` (including exact RFC 7396 `merge-patch+json`), `PUT`, and `DELETE` overlays; when an earlier planned inverse is non-simulatable (e.g. a compensating `POST`), conflicting or dependent later checks are reported as `deferred` (`ok: false`) rather than silently treated as ready. `--dry-run` is supported on `undo` and `journal --prune` only (rejected on `wrap` and `verify`). Secret-looking fields in planned inverses, conflict diagnostics, and `describeEntry` paths are redacted automatically; use `--redact` with `journal --json` and `journal --resolve --json` to mask secrets in raw journal exports too.
+- **Reconciling unresolved entries (`resolve()` / `journal --resolve <seq> --as confirmed|void|undone [--note] [--force]`):** resolves `pending` or `unknown` entries (and dead interrupted undo attempts) once an operator verifies what happened. `confirmed` keeps replay protection active; `void` drops the entry and unblocks retries; `undone` settles it as undone. Live in-progress `pending` entries and active undo attempts refuse resolution unless `--force` is passed.
+- **Safe pruning (`prune()` / `journal --prune [--older-than 7d] [--keep-last N] [--include-irreversible] [--dry-run]`):** by default prunes only settled `undone` entries that have no replay fingerprint and no `idMap` remappings, while preserving a durable sequence high-water mark so pruned sequence numbers are never reused. Active undoable entries, unresolved `pending`/`unknown` entries, and `idMap` remappings remain protected. Passing `--include-irreversible` also prunes completed/undone irreversible entries, which **removes their replay-protection fingerprints** — use it only after their replay window has expired.
+
+**Several agents can share a journal file**, in any mix of TypeScript and Python processes. Every write holds `<journal>.lock` for a moment, reads what the others appended since, and numbers its entry after theirs. A replay check happens in the same turn as writing the pending entry, and ownership is revalidated under the store lock immediately before every forward transmission (including retries) and every inverse transmission (rechecking active dependents and session scope before sending). So when two processes make the same irreversible call at the same moment, one makes it and the other gets `ReplayBlockedError`; operator resolutions during backoff or pre-send hooks stop the stale attempt from transmitting. Undo first reads what others appended and re-checks dependents right before sending, refusing to orphan another process's later write (note that against non-transactional external REST APIs, an independent remote write already on the wire at the exact instant an inverse executes cannot be prevented by client-side locking alone). `undo()` with no argument undoes this session's latest write; when a fresh client has made no writes in its own session (for example, opened specifically to roll back an earlier run), it falls back to the journal's latest active entry. A lock left by a crashed process on the same host is taken over; a writer waits up to 10 s (`new FileJournalStore(path, { lockTimeoutMs })`) for a lock held on another host, then fails with `JournalLockedError`. `undogen journal --compact` is safe while others write. Built-in `FileJournalStore` and `MemoryJournalStore` both provide atomic consumer updates (`updateFor`); custom stores opt in by implementing `update()` (without it, only one client should write at a time).
+
+**Journal format & upgrades:** Journal format version 2 adds persistent `undoClaim` / `pendingOwner` ownership records, canonical v2 replay fingerprints (`fingerprintVersion: 2`), and `$undogenMeta` records (`formatVersion: 2`, emitted when `compact()` or `prune()` drops trailing entries while preserving a higher `maxSeq`). Readers and writers validate `formatVersion` in `1..2` before reading, repairing, or appending to any journal and reject unknown future versions rather than misinterpreting them. Pre-v2 **full** journals re-derive canonical v2 replay fingerprints automatically from stored requests; pre-v2 **minimal** journals (whose request bodies were stripped) use bounded cross-runtime legacy matching (up to 6 integral numeric slots plus Python/JS numeric/key variants) and fail closed into explicit replay approval when a stripped legacy payload exceeds exact enumeration. Because earlier runtimes do not understand `$undogenMeta` records or persistent undo claims, **upgrade all processes sharing a journal file together** rather than mixing old and new writers on the same file.
 
 Query parameters, form and multipart bodies, header functions and a `beforeRequest` hook (for request signing) are supported.
 
@@ -289,7 +299,7 @@ Tools don't come with routes, so plans come from names, input schemas, annotatio
 
 Outcomes: verified, compensated (a compensating undo, e.g. closed rather than deleted, leaves the expected difference), failed (exit 1), inconclusive (the probe didn't show the change), gated. On the reference memory server, `create_entities` and `create_relations` verify and its other writes are gated; filesystem gets undo for `move_file`.
 
-**Overrides** declare what can't be inferred (`--overrides tools.json`):
+**Overrides** declare what can't be inferred (`--overrides tools.json`). `result.*` and `before.*` bindings are validated against declared `outputSchema`s when present; when a wrapped tool declares no `outputSchema`, operator-written `result.*` bindings cannot be statically verified ahead of time and are checked at runtime on the first call:
 
 ```json
 { "create_page": { "inverse": "archive_page", "arguments": { "page_id": "result.id" } },
@@ -300,17 +310,17 @@ Outcomes: verified, compensated (a compensating undo, e.g. closed rather than de
 
 **Not yet:** OAuth sign-in for hosted servers. Dependencies are found by id, so short names referenced under other argument names (a memory graph's relation `from`/`to`) aren't seen.
 
-**Cascades** (here and in the HTTP runtime): dependents are undone first, then the entry itself, so a create that the same session edited later is rolled back cleanly. Writes from other sessions anywhere in the cascade refuse it before anything is undone. If the entry's own conflict check then finds someone else's change, the dependents stay undone and the error lists them.
+**Cascades** (here and in the HTTP runtime): dependents are undone first, then the entry itself, so a create that the same session edited later is rolled back cleanly. Writes from other sessions anywhere in the cascade refuse it before the entry itself is undone (if another session appends a dependent right before the parent inverse is sent, same-session dependents already rolled back stay undone and the entry itself is left untouched). If the entry's own conflict check then finds someone else's change, the dependents stay undone and the error lists them.
 
 ### 5. Python agents
 
 ```bash
 npx undogen compile openapi.yaml -o undogen.json   # operations + compiled plans
-pip install undogen                                # no dependencies (until released: pip install ./python from a clone)
+pip install undogen                                # no dependencies
 ```
 
 ```python
-from undogen import UndoableClient
+from undogen import AsyncUndoableClient, UndoableClient
 from undogen.adapters.langchain import to_langchain_tools          # pip install "undogen[langchain]"
 from undogen.adapters.openai_agents import to_openai_agents_tools  # pip install "undogen[openai-agents]"
 
@@ -318,7 +328,7 @@ client = UndoableClient("undogen.json", "https://sandbox.example.com")
 tools = to_openai_agents_tools(client)   # irreversible tools use the SDK's needs_approval
 ```
 
-The Python client implements the same conflict checks, dependency handling, id remapping and replay guard, and its journal is the same JSON Lines format, so `undogen undo` can roll back a Python agent's session. See [python/README.md](python/README.md).
+The Python runtime also provides stdlib-only `AsyncUndoableClient` (Python 3.9+, `await AsyncUndoableClient.open(...)`, async `headers`/`before_request`/`allow_irreversible` callbacks, an async `await client.prune(...)` maintenance wrapper, and an optional sync or async `transport=` callable for custom HTTP stacks like `httpx` or `aiohttp`). Note that `call(..., approved=True)` satisfies the irreversible approval gate only — it does **not** bypass replay protection when `allow_replays=False`. Both sync and async clients implement the same conflict checks, dependency handling, id remapping, dry-run planning, resolution, pruning, and replay guard, sharing the exact same JSON Lines journal format with TypeScript (`undogen undo` can roll back a Python agent's session). See [python/README.md](python/README.md).
 
 ### 6. Gate pull requests on it
 
@@ -418,13 +428,13 @@ Four commands help fill the gaps:
 
 | API | Write operations | Undo derived | Irreversible (gated) | Unknown | Time (incl. download) |
 |---|---:|---:|---:|---:|---:|
-| GitHub REST | 614 | 65% | 131 | 81 | 0.6s |
-| Kubernetes (Swagger 2.0) | 586 | 78% | 114 | 12 | 0.1s |
-| DigitalOcean (hundreds of `$ref` files) | 448 | 60% | 90 | 88 | 10–40s |
-| Stripe | 339 | 41% | 135 | 66 | 0.3s |
-| Asana | 143 | 73% | 9 | 29 | 0.8s |
-| Twilio | 94 | 68% | 18 | 12 | 0.1s |
-| Slack (Swagger 2.0, RPC) | 94 | 32% | 11 | 53 | 0.1s |
+| GitHub REST | 632 | 65% | 137 | 82 | 2.0s |
+| Kubernetes (Swagger 2.0) | 586 | 78% | 114 | 12 | 0.8s |
+| DigitalOcean (hundreds of `$ref` files) | 500 | 58% | 98 | 111 | 10–195s |
+| Stripe | 339 | 41% | 135 | 66 | 1.0s |
+| Asana | 171 | 77% | 11 | 29 | 0.9s |
+| Twilio | 94 | 68% | 18 | 12 | 1.0s |
+| Slack (Swagger 2.0, RPC) | 94 | 32% | 11 | 53 | 0.8s |
 
 "Undo derived" is the share of write operations that get an inverse with zero hand-written code; the rest is either gated or explicitly flagged `unknown`. On GitHub, for example:
 
@@ -461,7 +471,7 @@ npx tsx scripts/benchmark.ts --out docs/benchmarks.md   # analyze public API des
 npm run build && python3 scripts/render_demo_gif.py     # regenerate docs/demo.gif from real CLI output (needs Pillow)
 ```
 
-Requires Node.js 20 or newer. See [CONTRIBUTING.md](CONTRIBUTING.md) (including how analyzer changes are checked against real APIs with `scripts/plan-diff.ts`), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
+Requires Node.js 20 or newer. See [CONTRIBUTING.md](CONTRIBUTING.md) (including how analyzer changes are checked against real APIs with `scripts/plan-diff.ts`), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

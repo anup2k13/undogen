@@ -11,7 +11,7 @@ import { initFiles } from '../src/init.js';
 import { candidateIds, learn } from '../src/learn.js';
 import { createMcpServer } from '../src/mcp.js';
 import { toolDefinitions } from '../src/tools.js';
-import { UndoableClient } from '../src/runtime.js';
+import { MemoryJournalStore, UndoableClient } from '../src/runtime.js';
 import { startTodoServer } from '../examples/todo-api/server.js';
 import { parse as parseYaml } from 'yaml';
 
@@ -25,15 +25,19 @@ beforeAll(async () => {
 afterAll(() => server.close());
 
 async function connect(
-  opts: { elicit?: (msg: string) => { action: 'accept' | 'decline'; content?: Record<string, unknown> }; irreversible?: 'ask' | 'allow' | 'deny'; fetch?: typeof fetch } = {},
+  opts: {
+    elicit?: (msg: string) => { action: 'accept' | 'decline'; content?: Record<string, unknown> } | Promise<{ action: 'accept' | 'decline'; content?: Record<string, unknown> }>;
+    irreversible?: 'ask' | 'allow' | 'deny';
+    fetch?: typeof fetch;
+  } = {},
 ) {
-  const { server: mcp } = await createMcpServer({ spec, baseUrl: server.url, irreversible: opts.irreversible, fetch: opts.fetch });
+  const { server: mcp, client: undoClient } = await createMcpServer({ spec, baseUrl: server.url, irreversible: opts.irreversible, fetch: opts.fetch });
   const client = new Client({ name: 'test', version: '1' }, { capabilities: opts.elicit ? { elicitation: { form: {} } } : {} });
   const asked: string[] = [];
   if (opts.elicit) {
     client.setRequestHandler(ElicitRequestSchema, async (req) => {
       asked.push(req.params.message);
-      return opts.elicit!(req.params.message);
+      return await opts.elicit!(req.params.message);
     });
   }
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -43,7 +47,7 @@ async function connect(
     const text = (res.content as Array<{ text: string }>)[0]!.text;
     return { isError: !!res.isError, body: JSON.parse(text) };
   };
-  return { client, call, asked };
+  return { client, undoClient, call, asked };
 }
 
 describe('MCP proxy', () => {
@@ -152,6 +156,56 @@ describe('MCP proxy', () => {
     expect((await call('sendReminder', { todoId: id })).isError).toBe(true);
   });
 
+  it('does not execute an irreversible call when cancelled during elicitation', async () => {
+    let release!: () => void;
+    let prompted!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const shown = new Promise<void>((r) => (prompted = r));
+    const { client, undoClient, call } = await connect({
+      elicit: async () => {
+        prompted();
+        await released;
+        return { action: 'accept', content: { approve: true } };
+      },
+    });
+    const id = (await call('createTodo', { body: { title: 'cancel-me' } })).body.data.id;
+    const sentBefore = server.sentReminders.length;
+    const ac = new AbortController();
+    const pending = client.callTool({ name: 'sendReminder', arguments: { todoId: id } }, undefined, { signal: ac.signal });
+    await shown;
+    ac.abort(new Error('client cancelled'));
+    await expect(pending).rejects.toThrow();
+    release();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(server.sentReminders.length).toBe(sentBefore);
+    expect(undoClient.journal.some((e) => e.operationId === 'sendReminder')).toBe(false);
+  });
+
+  it('cancels immediately even if elicitInput ignores the abort signal', async () => {
+    const { server: mcp, client: undoClient } = await createMcpServer({ spec, baseUrl: server.url });
+    const client = new Client({ name: 'test', version: '1' }, { capabilities: { elicitation: { form: {} } } });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcp.connect(a), client.connect(b)]);
+    let prompted!: () => void;
+    const shown = new Promise<void>((r) => (prompted = r));
+    // Stub elicitInput to ignore options.signal and hang forever.
+    mcp.elicitInput = () => {
+      prompted();
+      return new Promise(() => undefined);
+    };
+    const created = await client.callTool({ name: 'createTodo', arguments: { body: { title: 'hang-elicit' } } });
+    const id = JSON.parse((created.content as Array<{ text: string }>)[0]!.text).data.id;
+    const sentBefore = server.sentReminders.length;
+    const ac = new AbortController();
+    const pending = client.callTool({ name: 'sendReminder', arguments: { todoId: id } }, undefined, { signal: ac.signal });
+    await shown;
+    ac.abort(new Error('client cancelled'));
+    await expect(pending).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(server.sentReminders.length).toBe(sentBefore);
+    expect(undoClient.journal.some((e) => e.operationId === 'sendReminder')).toBe(false);
+  });
+
   it("returns conflicts as tool errors instead of overwriting someone's change", async () => {
     const { call } = await connect();
     const id = (await call('createTodo', { body: { title: 'a' } })).body.data.id;
@@ -159,7 +213,26 @@ describe('MCP proxy', () => {
     await fetch(`${server.url}/todos/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'human' }) });
     const res = await call('undogen_undo', { seq: 2 });
     expect(res.isError).toBe(true);
-    expect(res.body).toMatchObject({ error: 'ConflictError', status: 'conflict' });
+    expect(res.body).toMatchObject({
+      error: 'ConflictError',
+      status: 'conflict',
+      conflicts: [{ field: 'title', expected: 'agent', actual: 'human' }],
+    });
+  });
+
+  it('includes dependents on DependencyError payloads returned by MCP undo tools', async () => {
+    const { call } = await connect();
+    const id = (await call('createTodo', { body: { title: 'parent' } })).body.data.id;
+    await call('updateTodo', { todoId: id, body: { title: 'child-write' } });
+    const res = await call('undogen_undo', { seq: 1 });
+    expect(res.isError).toBe(true);
+    expect(res.body).toMatchObject({
+      error: 'DependencyError',
+      entry: 1,
+      status: 'active',
+      dependents: [{ seq: 2, operationId: 'updateTodo' }],
+    });
+    expect(typeof res.body.dependents[0].session).toBe('string');
   });
 });
 
@@ -426,5 +499,174 @@ describe('compact mode: preview by the names search returns', () => {
     const found = (await tools.undogen_search!.execute({ query: 'create issue' })) as { results: Array<{ operation: string }> };
     expect(found.results[0]!.operation).toBe('issues_create');
     expect(await tools.undogen_preview!.execute({ tool: 'issues_create' })).toMatchObject({ tool: 'issues_create', operation: 'POST /repos/{repo}/issues' });
+  });
+});
+
+describe('MCP redaction (H12+L3) and post-approval cancellation (M3)', () => {
+  it('masks secret path/query params in describeCall, redacts toJSON() secrets, and redacts ConflictError payloads', async () => {
+    const { describeCall, maskedJson } = await import('../src/mcp.js');
+    const op = parseSpec({
+      openapi: '3.0.3',
+      info: { title: 'Sec', version: '1' },
+      paths: {
+        '/tokens/{api_token}': {
+          post: {
+            operationId: 'useToken',
+            parameters: [
+              { name: 'api_token', in: 'path', required: true, schema: { type: 'string' } },
+              { name: 'api_key', in: 'query', schema: { type: 'string' } },
+              { name: 'label', in: 'query', schema: { type: 'string' } },
+            ],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    }).operations[0]!;
+    const desc = describeCall(op, {
+      params: { api_token: 'tok_path_secret' },
+      query: { api_key: 'sk_query_secret', label: 'public' },
+      body: { ok: 1, custom: { toJSON: () => ({ safe: true, password: 'pw_from_tojson' }) } },
+    });
+    expect(desc).not.toContain('tok_path_secret');
+    expect(desc).not.toContain('sk_query_secret');
+    expect(desc).not.toContain('pw_from_tojson');
+    expect(desc).toContain('label=public');
+    expect(desc).toContain('‹hidden›');
+    expect(maskedJson({ toJSON: () => ({ secret: 'hidden_val', ok: 1 }) })).toBe('{"secret":"‹hidden›","ok":1}');
+
+    // ConflictError redacts secret-looking fields in both message and structured conflicts
+    const { ConflictError } = await import('../src/runtime.js');
+    const ce = new ConflictError(
+      { seq: 1, session: 's', at: '', operationId: 'updateCred', request: { operationId: 'updateCred', method: 'patch', path: '/c' }, response: { status: 200, data: {}, headers: {} }, plan: { reversibility: 'reversible', strategy: 'restore-snapshot', confidence: 0.9 }, inverse: null, status: 'conflict', undone: false },
+      [{ field: 'credentials.password', expected: 'old_pw', actual: 'new_pw' }, { field: 'title', expected: 'a', actual: 'b' }],
+    );
+    expect(ce.message).not.toContain('old_pw');
+    expect(ce.message).not.toContain('new_pw');
+    expect(ce.conflicts).toEqual([
+      { field: 'credentials.password', expected: '‹hidden›', actual: '‹hidden›' },
+      { field: 'title', expected: 'a', actual: 'b' },
+    ]);
+  });
+
+  it('M3: cancelling MCP request after approval while headers() is suspended aborts before HTTP send and voids pending', async () => {
+    let headersEntered!: () => void;
+    const inHeaders = new Promise<void>((r) => (headersEntered = r));
+    let releaseHeaders!: () => void;
+    const holdHeaders = new Promise<void>((r) => (releaseHeaders = r));
+    let upstreamCalls = 0;
+    const store = new MemoryJournalStore();
+    const { server: mcpServer } = await createMcpServer({
+      spec,
+      baseUrl: 'http://mock',
+      store,
+      irreversible: 'allow',
+      headers: async () => {
+        headersEntered();
+        await holdHeaders;
+        return { authorization: 'Bearer tok' };
+      },
+      fetch: async () => {
+        upstreamCalls++;
+        return new Response(JSON.stringify({ ok: true }), { status: 202 });
+      },
+    });
+    const mcpClient = new Client({ name: 'test', version: '1' });
+    const [t1, t2] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(t1);
+    await mcpClient.connect(t2);
+    const ac = new AbortController();
+    const callP = mcpClient.callTool({ name: 'sendReminder', arguments: { todoId: 't-m3' } }, undefined, { signal: ac.signal });
+    await inHeaders;
+    ac.abort(new Error('cancelled during headers'));
+    releaseHeaders();
+    await expect(callP).rejects.toThrow();
+    expect(upstreamCalls).toBe(0);
+    expect(await store.load()).toEqual([]);
+  });
+
+  it('P0-5 (CR-4) + P1-8 (ME-8): rejects malformed/unknown destructive selectors with zero rollbacks and displays both inProgress + replayOf in HTTP MCP elicitation', async () => {
+    // 1. Direct toolDefinitions() rejects malformed/null/unknown/unsafe-int selectors with ZERO rollbacks
+    const client = new UndoableClient({ spec, baseUrl: server.url });
+    await client.call('createTodo', { body: { title: 'keep-me' } });
+    const tools = Object.fromEntries(toolDefinitions(client, spec.operations).map((t) => [t.name, t]));
+    for (const [name, badArgs] of [
+      ['undogen_undo', null],
+      ['undogen_undo', { seq: '1' }],
+      ['undogen_undo', { seq: null }],
+      ['undogen_undo', { seq: 0 }],
+      ['undogen_undo', { seq: 9007199254740992 }],
+      ['undogen_undo', { checkpoint: 1 }],
+      ['undogen_undo_all', null],
+      ['undogen_undo_all', { to: '1' }],
+      ['undogen_undo_all', { to: null }],
+      ['undogen_undo_all', { to: 9007199254740992 }],
+      ['undogen_undo_all', { checkpoint: 1 }],
+    ] as const) {
+      await expect(tools[name]!.execute(badArgs as unknown as Record<string, unknown>), `${name} ${JSON.stringify(badArgs)}`).rejects.toThrow();
+    }
+    // Also verify compact undogen_call rejects explicit null input container without mutating
+    const compactTools = Object.fromEntries(toolDefinitions(client, spec.operations, { compact: true }).map((t) => [t.name, t]));
+    await expect(compactTools.undogen_call!.execute({ operation: 'createTodo', input: null })).rejects.toThrow(/must be a JSON object/);
+    expect(client.journal).toHaveLength(1);
+    expect(client.journal[0]!.status).toBe('active');
+
+    // 2. HTTP MCP server rejects malformed/null/unknown selectors with ZERO rollbacks AND shows both inProgress + replayOf
+    const { ElicitRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+    const prompts: string[] = [];
+    let secondEntered!: () => void;
+    let releaseSecond!: () => void;
+    const pSecondIn = new Promise<void>((r) => (secondEntered = r));
+    const pSecondHold = new Promise<void>((r) => (releaseSecond = r));
+    let elicitCount = 0;
+
+    const { server: mcpServer } = await createMcpServer({
+      spec,
+      baseUrl: server.url,
+      irreversible: 'ask',
+    });
+    const mcpClient = new Client({ name: 'test-cr4-me8', version: '1' }, { capabilities: { elicitation: { form: {} } } });
+    mcpClient.setRequestHandler(ElicitRequestSchema, async (req) => {
+      elicitCount++;
+      prompts.push((req.params as { message: string }).message);
+      if (elicitCount === 1) return { action: 'accept', content: { approve: true } };
+      if (elicitCount === 2) {
+        secondEntered();
+        await pSecondHold;
+        return { action: 'accept', content: { approve: false } };
+      }
+      return { action: 'accept', content: { approve: false } };
+    });
+    const [t1, t2] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(t1);
+    await mcpClient.connect(t2);
+
+    const created = await mcpClient.callTool({ name: 'createTodo', arguments: { body: { title: 'mcp-keep' } } });
+    const todoId = JSON.parse((created.content as Array<{ text: string }>)[0]!.text).data.id as string;
+
+    for (const [name, badArgs] of [
+      ['undogen_undo', { seq: '1' }],
+      ['undogen_undo', { seq: null }],
+      ['undogen_undo', { checkpoint: 1 }],
+      ['undogen_undo_all', { to: '1' }],
+      ['undogen_undo_all', { to: null }],
+      ['undogen_undo_all', { checkpoint: 1 }],
+    ] as const) {
+      const r = await mcpClient.callTool({ name, arguments: badArgs as Record<string, unknown> });
+      expect(r.isError, `${name} ${JSON.stringify(badArgs)}`).toBe(true);
+    }
+    expect((await fetch(`${server.url}/todos/${todoId}`)).status).toBe(200);
+
+    // Dual inProgress + replayOf in HTTP MCP elicitation prompt
+    await mcpClient.callTool({ name: 'sendReminder', arguments: { todoId } });
+    const p2 = mcpClient.callTool({ name: 'sendReminder', arguments: { todoId } });
+    await pSecondIn;
+    await mcpClient.callTool({ name: 'sendReminder', arguments: { todoId } });
+    releaseSecond();
+    await p2;
+
+    const thirdPrompt = prompts[2]!;
+    expect(thirdPrompt).toContain("hasn't finished yet");
+    expect(thirdPrompt).toContain('#2');
+    expect(thirdPrompt.indexOf("hasn't finished yet")).toBeLessThan(thirdPrompt.indexOf('#2'));
   });
 });

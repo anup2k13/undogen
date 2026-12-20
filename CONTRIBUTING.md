@@ -19,10 +19,15 @@ Node.js 20+ and Python 3.9+.
 | `src/runtime.ts` | `UndoableClient`: journaling, conflict checks, undo, id remapping, stores |
 | `src/verify.ts` | Proving plans against a sandbox |
 | `src/tools.ts`, `src/mcp.ts` | Agent tools and the MCP server |
+| `src/wrap/` | Experimental MCP proxy (`undogen wrap`): planning, session, server, verification and CLI for existing MCP servers |
+| `src/report.ts` | Terminal, Markdown, HTML, JUnit, SARIF and badge output with secret redaction |
+| `src/typegen.ts` | TypeScript interface generation (`undogen types`) |
 | `src/lint.ts`, `src/diff.ts`, `src/learn.ts`, `src/init.ts`, `src/export.ts` | The other commands |
-| `python/undogen/` | The Python runtime, reading plans compiled by `undogen compile` |
+| `src/cli.ts`, `src/index.ts`, `src/types.ts`, `src/version.ts` | CLI entry point, public exports, shared types and package version |
+| `python/undogen/` | The Python runtime and CLI, reading plans compiled by `undogen compile` |
+| `python/undogen/adapters/` | Framework adapters (`langchain`, `openai_agents`) |
 | `examples/todo-api/` | The demo API with two planted reversibility bugs |
-| `test/fixtures/` | Other test APIs (a three-level projects API) |
+| `test/fixtures/` | Other test APIs (a three-level projects API, MCP server fixtures, parity helper) |
 
 ## Changing the analyzer
 
