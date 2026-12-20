@@ -19,13 +19,13 @@ export interface McpTool {
   inputSchema: { type: 'object'; properties?: Record<string, unknown>; required?: string[] };
   annotations?: { title?: string; readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
   /** When present, result bindings and snapshots are checked against it instead of guessed. */
-  outputSchema?: { type?: string; properties?: Record<string, unknown> };
+  outputSchema?: { type?: string; properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean | Record<string, unknown> };
 }
 
 /** Where an argument of a follow-up call comes from. */
 export type ArgSource =
-  /** An argument of the original call. */
-  | { from: 'args'; key: string }
+  /** An argument of the original call; `required`: must be present at runtime (do not silently omit). */
+  | { from: 'args'; key: string; required?: boolean }
   /** A field of the original call's result: the first of these (dotted) keys that is present; `items[].id` collects a field of every item. */
   | { from: 'result'; keys: string[] }
   /** A field of the state read before the call; `optional`: left out when the state has no value for it. */
@@ -70,16 +70,35 @@ export interface ToolPlan {
   caveats: string[];
 }
 
+export interface ToolCallOverride {
+  tool: string;
+  arguments?: Record<string, unknown>;
+}
+
 /**
  * Overrides, keyed by tool name. Argument values are `args.<name>`,
  * `result.<path>` or `before.<path>`; anything else is a fixed value.
  *
  *   { "create_page": { "inverse": "archive_page", "arguments": { "page_id": "result.id" } },
+ *     "update_page": { "snapshot": { "tool": "get_page", "arguments": { "id": "args.id" } },
+ *                      "check": { "tool": "get_page", "arguments": { "id": "args.id" } },
+ *                      "inverse": "update_page", "arguments": { "id": "args.id", "title": "before.title" } },
  *     "run_workflow": { "reversibility": "irreversible", "reason": "starts a deploy" } }
  */
 export type ToolOverrides = Record<
   string,
-  { reversibility?: 'irreversible' | 'no-side-effects' | 'unknown'; inverse?: string; arguments?: Record<string, unknown>; reason?: string }
+  {
+    reversibility?: 'irreversible' | 'no-side-effects' | 'unknown' | 'reversible' | 'compensable';
+    inverse?: string;
+    arguments?: Record<string, unknown>;
+    /** Read made before the call so `before.<path>` bindings resolve in `inverse`. */
+    snapshot?: string | ToolCallOverride;
+    /** Read made before undoing to detect concurrent edits. */
+    check?: string | ToolCallOverride;
+    /** Marks a declared inverse as compensable instead of fully reversible. */
+    compensable?: boolean;
+    reason?: string;
+  }
 >;
 
 const READ_VERBS = new Set([
@@ -90,6 +109,25 @@ const GET_VERBS = new Set(['get', 'read', 'fetch', 'retrieve', 'describe', 'view
 const CREATE_VERBS = new Set(['create', 'add', 'new', 'insert', 'make', 'upload']);
 const DELETE_VERBS = new Set(['delete', 'remove', 'destroy', 'erase', 'drop', 'trash']);
 const UPDATE_VERBS = new Set(['update', 'edit', 'modify', 'set', 'patch', 'change', 'rename', 'replace']);
+/** Common mutating verbs absent from analyze.ts's HTTP verb sets, so they beat read words like `query`/`view`/`list`/`diff`. */
+const EXTRA_MUTATING_VERBS = new Set([
+  'write', 'apply', 'run', 'exec', 'execute', 'clear', 'reset', 'flush', 'truncate', 'save',
+  'append', 'push', 'pop', 'post', 'put', 'overwrite', 'import', 'sync', 'restore', 'drop',
+  'alter', 'insert', 'mutate', 'invoke', 'trigger', 'commit', 'deploy', 'migrate', 'grant', 'revoke',
+  'move', 'upsert', 'copy', 'clone', 'unset', 'unlink', 'clean', 'empty', 'rebuild', 'reindex',
+]);
+/**
+ * Unambiguous irreversible verbs anywhere in a tool name (aligned with analyze.ts).
+ * Noun-ambiguous words (`email`, `emails`, `charge`, `charges`, `transfer`, `transfers`, `refund`, `refunds`, `payout`, `merge`, `block`)
+ * are excluded so `list_emails`, `get_charge`, `list_transfers`, `list_refund`, and `update_email` aren't misclassified.
+ */
+const STRONG_IRREVERSIBLE_VERBS = new Set([
+  'send', 'sends', 'sending', 'notify', 'notifies', 'notifying', 'emailing', 'sms',
+  'broadcast', 'broadcasts', 'charging',
+  'purge', 'purges', 'wipe', 'wipes', 'shred', 'deliver', 'delivers',
+  'dispatch', 'dispatches', 'execute', 'executes', 'exec', 'remind', 'reminds',
+  'redeliver', 'rerun', 'trigger', 'triggers',
+]);
 const PAIR_OF = new Map<string, string[]>();
 for (const [a, b] of ACTION_PAIRS) {
   PAIR_OF.set(a, [...(PAIR_OF.get(a) ?? []), b]);
@@ -98,6 +136,35 @@ for (const [a, b] of ACTION_PAIRS) {
 /** Words a getter's name may add to the noun: get_file_contents reads a file. */
 const READ_SUFFIXES = new Set(['content', 'contents', 'detail', 'details', 'info', 'data', 'metadata', 'by', 'id']);
 const ALL_VERBS = new Set([...READ_VERBS, ...CREATE_VERBS, ...DELETE_VERBS, ...UPDATE_VERBS, ...PAIR_OF.keys(), ...IRREVERSIBLE_VERBS, ...ONE_WAY_VERBS]);
+const WRITE_VERBS = new Set([...[...ALL_VERBS].filter((w) => !READ_VERBS.has(w)), ...EXTRA_MUTATING_VERBS]);
+/**
+ * Unambiguous mutating verbs for `<read_word>_<verb>` names (`list_clear`, `view_delete`, `query_write`,
+ * `diff_apply`). Noun-ambiguous words (`email`, `charge`, `transfer`, `refund`, `payout`, `merge`, `block`,
+ * `post`, `patch`, `archive`, `run`, `new`, etc.) are excluded so `list_email`, `validate_email`,
+ * `search_charge`, `list_transfer`, `list_refund`, `list_post`, `list_run`, `validate_patch`, and
+ * `download_archive` stay read-only.
+ */
+const TAIL_WRITE_VERBS = new Set([
+  'create', 'add', 'delete', 'remove', 'destroy', 'erase', 'trash', 'drop', 'insert', 'upload',
+  'update', 'edit', 'modify', 'rename', 'replace', 'restore',
+  'write', 'apply', 'exec', 'execute', 'clear', 'reset', 'flush', 'truncate', 'save',
+  'append', 'overwrite', 'sync', 'alter', 'mutate', 'invoke', 'migrate', 'grant', 'revoke', 'deploy',
+  'upsert', 'unset', 'unlink', 'clean', 'empty', 'rebuild', 'reindex',
+  'send', 'notify', 'broadcast', 'purge', 'wipe', 'shred', 'deliver', 'cancel', 'dismiss',
+  'enable', 'disable', 'activate', 'deactivate', 'install', 'uninstall', 'ban', 'unban',
+  'suspend', 'unsuspend', 'approve', 'reject', 'publish', 'unpublish', 'trigger', 'rotate',
+  'assign', 'unassign', 'attach', 'detach', 'subscribe', 'unsubscribe', 'enroll', 'unenroll',
+  'register', 'unregister', 'promote', 'demote', 'restart', 'terminate', 'abort', 'revert', 'rollback', 'undo',
+  'unlock', 'unarchive', 'unblock', 'unpin', 'unstar', 'reopen', 'unhide', 'unfreeze',
+]);
+/**
+ * Verbs that can act as nouns at the end of a name (`get_permission_set`, `list_locks`),
+ * so they beat a leading read verb when they appear BEFORE another word (`get_file_set_permissions`,
+ * `read_doc_move_folder`, `get_issue_close_ticket`).
+ */
+const MEDIAL_WRITE_VERBS = new Set([
+  'set', 'put', 'move', 'close', 'lock', 'hide', 'freeze', 'start', 'stop', 'pause', 'resume',
+]);
 
 /** Argument pairs a move or rename can be reversed by swapping. */
 const MOVE_ARGS: Array<[string, string]> = [
@@ -116,6 +183,7 @@ interface Named {
   /** The words the plan is made from: the tool's name, or the action and the tool's noun. */
   words: string[];
   verb: string | undefined;
+  verbIndex: number;
   /** The other words of the name, singular: create_issue_comments -> "issue comment". */
   noun: string;
   props: Set<string>;
@@ -139,9 +207,26 @@ function dispatchValues(prop: unknown): string[] {
 }
 
 function named(tool: McpTool, key: string, words: string[], required: string[], dispatch?: Named['dispatch']): Named {
-  // A write verb wins over a read verb anywhere in the name: shopping_list_add_item adds, saved_view_delete deletes.
-  const write = words.findIndex((w) => ALL_VERBS.has(w) && !READ_VERBS.has(w));
-  const i = write !== -1 ? write : words.findIndex((w) => ALL_VERBS.has(w));
+  const first = words[0];
+  let i = -1;
+  if (first && READ_VERBS.has(first)) {
+    // Unambiguous irreversible verbs anywhere (get_then_send_email, read_purge_cache),
+    // write verbs after "and"/"then" (get_and_update_issue, read_then_delete_file),
+    // any unambiguous mutating verb anywhere after the leading read word (list_add_item,
+    // get_user_grant_access, read_project_deploy, query_write, diff_apply, list_foo_clear),
+    // or a medial action verb followed by a target noun (get_file_set_permissions, read_doc_move_folder)
+    // beat the leading read word.
+    const strongIrrev = words.findIndex((w, j) => j >= 1 && STRONG_IRREVERSIBLE_VERBS.has(w));
+    const conjWrite = words.findIndex((w, j) => j >= 2 && (words[j - 1] === 'and' || words[j - 1] === 'then') && WRITE_VERBS.has(w));
+    const anyTailWrite = words.findIndex(
+      (w, j) => j >= 1 && (TAIL_WRITE_VERBS.has(w) || (j < words.length - 1 && MEDIAL_WRITE_VERBS.has(w))),
+    );
+    i = strongIrrev !== -1 ? strongIrrev : conjWrite !== -1 ? conjWrite : anyTailWrite !== -1 ? anyTailWrite : 0;
+  } else {
+    // Only pick write/mutating verbs when the leading word isn't a read verb: an unknown leading word
+    // (sql_query) or mutating leading word (write_query, clear_list) must never lose to a later read word.
+    i = words.findIndex((w) => WRITE_VERBS.has(w));
+  }
   const verb = i === -1 ? undefined : words[i];
   const noun = words
     .filter((_, j) => j !== i)
@@ -149,7 +234,7 @@ function named(tool: McpTool, key: string, words: string[], required: string[], 
     .join(' ');
   const props = new Set(Object.keys(tool.inputSchema.properties ?? {}));
   if (dispatch) props.delete(dispatch.arg);
-  return { tool, key, dispatch, words, verb, noun, props, required: required.filter((r) => r !== dispatch?.arg), out: tool.outputSchema?.properties };
+  return { tool, key, dispatch, words, verb, verbIndex: i, noun, props, required: required.filter((r) => r !== dispatch?.arg), out: tool.outputSchema?.properties };
 }
 
 /** A tool, or one entry per action when one argument picks among several (GitHub's issue_write { method }). */
@@ -241,7 +326,7 @@ function mapArgs(source: Named, target: Named, fromResult: boolean): Record<stri
 }
 
 /** Whether `name` is the id of a `noun` itself (issue_number, card_id, id), not of a parent (board_id). */
-function namesOwnId(name: string, noun: string): boolean {
+export function namesOwnId(name: string, noun: string): boolean {
   const words = tokenize(name).map(stem);
   if (!['id', 'number', 'uuid', 'gid'].includes(words.at(-1)!)) return false;
   const rest = words.slice(0, -1).join(' ');
@@ -254,9 +339,45 @@ function guessed(source: Named, args: Record<string, ArgSource>): boolean {
 }
 const GUESS = "guessed from names (the tool declares no output schema): if a call's result doesn't fit, that call is journaled as not undoable and later calls need approval";
 
+/** Whether `n`'s name carries mutating, irreversible, or ambiguous evidence that contradicts `readOnlyHint: true`. */
+function hasContradictoryWriteEvidence(n: Named, all: Named[]): string | undefined {
+  const words = n.words.map(stem);
+  if (words.includes('or')) return `tool name "${n.key}" contains "or"`;
+  const strongIrrev = n.words.find((w) => STRONG_IRREVERSIBLE_VERBS.has(w));
+  if (strongIrrev) return `tool name "${n.key}" contains irreversible verb "${strongIrrev}"`;
+  if (n.verb && WRITE_VERBS.has(n.verb)) return `tool name "${n.key}" contains mutating verb "${n.verb}"`;
+  if (n.verb === 'show' && all.some((o) => o !== n && o.verb === 'hide' && sameNoun(o, n))) {
+    return `tool "${n.key}" is paired with a hide action`;
+  }
+  return undefined;
+}
+
+/**
+ * Whether `g` is independently validated as a read-only tool safe to call automatically for snapshots/checks.
+ * Excludes paired show/hide actions, tools marked destructive or readOnlyHint=false, compound writes,
+ * contradictory `readOnlyHint: true` annotations, and tools overridden to be non-read-only.
+ */
+function isSafeAutoRead(g: Named, all: Named[], overrides: ToolOverrides): boolean {
+  const ov = overrides[g.key] ?? overrides[g.tool.name];
+  if (ov) return ov.reversibility === 'no-side-effects';
+  const annotations = g.tool.annotations ?? {};
+  if (annotations.destructiveHint === true || annotations.readOnlyHint === false) return false;
+  if (hasContradictoryWriteEvidence(g, all)) return false;
+  if (annotations.readOnlyHint === true) return true;
+  return !!g.verb && READ_VERBS.has(g.verb) && g.verbIndex === 0;
+}
+
 /** The getter for `n`'s resource whose required arguments `n` has (so it can be called with them). */
-function getterFor(n: Named, all: Named[], argsFrom: Set<string>): Named | undefined {
-  return all.find((g) => g.verb && GET_VERBS.has(g.verb) && getterNoun(g, n) && g.required.length > 0 && g.required.every((r) => argsFrom.has(r)));
+function getterFor(n: Named, all: Named[], argsFrom: Set<string>, overrides: ToolOverrides): Named | undefined {
+  return all.find(
+    (g) =>
+      g.verb &&
+      GET_VERBS.has(g.verb) &&
+      isSafeAutoRead(g, all, overrides) &&
+      getterNoun(g, n) &&
+      g.required.length > 0 &&
+      g.required.every((r) => argsFrom.has(r)),
+  );
 }
 
 /** Whether a getter's declared output has a field for a part of the resource (get_issue -> labels for "label"). */
@@ -269,40 +390,277 @@ function stateValue(prop: unknown): string | undefined {
   return values?.find((v): v is string => typeof v === 'string' && SOFT_DELETE_STATES.includes(v));
 }
 
-function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): ToolPlan {
+function parseOverrideArgs(raw?: Record<string, unknown>): Record<string, ArgSource> {
+  const args: Record<string, ArgSource> = {};
+  for (const [k, v] of Object.entries(raw ?? {})) {
+    const m = typeof v === 'string' ? /^(args|result|before)\.(.+)$/.exec(v) : null;
+    args[k] = !m ? { value: v } : m[1] === 'result' ? { from: 'result', keys: [m[2]!] } : { from: m[1] as 'args' | 'before', key: m[2]! };
+  }
+  return args;
+}
+
+function parseOverrideCall(raw?: string | ToolCallOverride): ToolCallTemplate | undefined {
+  if (!raw) return undefined;
+  return typeof raw === 'string' ? { tool: raw, arguments: {} } : { tool: raw.tool, arguments: parseOverrideArgs(raw.arguments) };
+}
+
+function findOverrideTarget(refTool: string, all: Named[]): { target?: Named; error?: string } {
+  const exact = all.find((o) => o.key === refTool);
+  if (exact) return { target: exact };
+  const byName = all.filter((o) => o.tool.name === refTool);
+  if (!byName.length) return { error: `tool "${refTool}" does not exist on this server` };
+  if (byName.length > 1 || byName[0]!.dispatch) {
+    const examples = byName.map((m) => `"${m.key}"`).join(', ');
+    return { error: `tool "${refTool}" is a multi-action tool; specify an explicit action (${examples})` };
+  }
+  return { target: byName[0] };
+}
+
+/** Whether an `unsafeFlags` argument value is enabled (any truthy value, matching coercing validators like zod/pydantic). */
+export function isUnsafeFlagEnabled(value: unknown): boolean {
+  return Boolean(value);
+}
+
+/**
+ * Centralized automatic-read authorization checking both the resolved tool plan AND actual runtime arguments
+ * (refusing unknown tools, non-read-only plans, and nominally read-only tools called with an enabled `unsafeFlags` flag).
+ */
+export function isAuthorizedReadCall(
+  plan: ToolPlan,
+  args: Record<string, unknown>,
+  known = true,
+): { ok: boolean; reason?: string } {
+  if (!known) {
+    return { ok: false, reason: `tool "${plan.tool}" is not in the server's validated tool plans` };
+  }
+  if (plan.strategy !== 'no-side-effects' || plan.reversibility !== 'reversible') {
+    return { ok: false, reason: `tool "${plan.tool}" is not read-only (${plan.reversibility})` };
+  }
+  const flag = plan.unsafeFlags?.find((f) => isUnsafeFlagEnabled(args[f]));
+  if (flag) {
+    return { ok: false, reason: `tool "${plan.tool}" called with unsafe flag ${flag}: ${JSON.stringify(args[flag])}` };
+  }
+  return { ok: true };
+}
+
+/** Validate a dotted/array-item path (`a.b`, `items[].id`) against a JSON Schema when declared. */
+function checkSchemaPath(
+  schema: Record<string, unknown> | undefined,
+  path: string,
+): { status: 'exists' | 'missing' | 'unknown'; optional?: boolean } {
+  if (!schema || typeof schema !== 'object') return { status: 'unknown' };
+  const rawSegments = path.split('.');
+  if (rawSegments.some((s) => !s)) return { status: 'missing' };
+  let cur: Record<string, unknown> | undefined = schema;
+  let optional = false;
+  for (const rawSeg of rawSegments) {
+    if (!cur || typeof cur !== 'object') return { status: 'unknown' };
+    const isArrayHop = rawSeg.endsWith('[]');
+    const key = isArrayHop ? rawSeg.slice(0, -2) : rawSeg;
+    if (key) {
+      const curType = cur.type;
+      if (typeof curType === 'string' && curType !== 'object') return { status: 'missing' };
+      const props = cur.properties as Record<string, unknown> | undefined;
+      if (!props || typeof props !== 'object') return { status: 'unknown' };
+      if (!Object.prototype.hasOwnProperty.call(props, key)) {
+        const addl = cur.additionalProperties;
+        if (addl === true || (addl && typeof addl === 'object')) return { status: 'unknown' };
+        return { status: 'missing' };
+      }
+      if (Array.isArray(cur.required) && !(cur.required as unknown[]).includes(key)) {
+        optional = true;
+      }
+      cur = props[key] as Record<string, unknown> | undefined;
+    }
+    if (isArrayHop) {
+      if (!cur || typeof cur !== 'object') return { status: 'unknown' };
+      if (typeof cur.type === 'string' && cur.type !== 'array') return { status: 'missing' };
+      cur = cur.items as Record<string, unknown> | undefined;
+    }
+  }
+  return { status: 'exists', optional };
+}
+
+function validateOverrideCall(
+  kind: 'inverse' | 'snapshot' | 'check',
+  tpl: ToolCallTemplate,
+  source: Named,
+  all: Named[],
+  overrides: ToolOverrides,
+  snapshotTarget?: Named,
+): string | undefined {
+  const found = findOverrideTarget(tpl.tool, all);
+  if (!found.target) return `invalid override: ${kind} ${found.error}`;
+  const target = found.target;
+
+  // Reject conflicting dispatch literal arguments on multi-action targets.
+  if (target.dispatch && target.dispatch.arg in tpl.arguments) {
+    const provided = tpl.arguments[target.dispatch.arg]!;
+    if (!('value' in provided) || provided.value !== target.dispatch.value) {
+      return `invalid override: ${kind} tool "${tpl.tool}" fixes ${target.dispatch.arg}=${JSON.stringify(target.dispatch.value)}, which conflicts with override argument "${target.dispatch.arg}"`;
+    }
+  }
+
+  const missingReq = target.required.filter((r) => !(r in tpl.arguments));
+  if (missingReq.length) return `invalid override: ${kind} tool "${tpl.tool}" is missing required argument(s): ${missingReq.join(', ')}`;
+
+  // Validate every `args.<key>`, `result.<path>`, and `before.<path>` binding against schemas & evaluation phase.
+  const sourceHasProps = source.tool.inputSchema.properties !== undefined;
+  const sourceOutSchema = source.tool.outputSchema as Record<string, unknown> | undefined;
+  const snapOutSchema = snapshotTarget?.tool.outputSchema as Record<string, unknown> | undefined;
+  for (const [argName, src] of Object.entries(tpl.arguments)) {
+    const isTargetRequired = target.required.includes(argName);
+    if ('from' in src && src.from === 'args') {
+      if (sourceHasProps && !source.props.has(src.key) && src.key !== source.dispatch?.arg) {
+        return `invalid override: ${kind} argument "${argName}" references nonexistent args.${src.key} on "${source.key}"`;
+      }
+      if (isTargetRequired) {
+        src.required = true;
+        if (sourceHasProps && !source.required.includes(src.key) && src.key !== source.dispatch?.arg) {
+          return `invalid override: ${kind} required argument "${argName}" maps from optional args.${src.key} on "${source.key}"`;
+        }
+      }
+    } else if ('from' in src && src.from === 'result') {
+      if (kind === 'snapshot') {
+        return `invalid override: snapshot argument "${argName}" cannot reference result.${src.keys[0]} (snapshot runs before the tool call)`;
+      }
+      for (const keyPath of src.keys) {
+        if (!keyPath || keyPath.startsWith('.') || keyPath.endsWith('.') || keyPath.includes('..')) {
+          return `invalid override: ${kind} argument "${argName}" has malformed result path "${keyPath}"`;
+        }
+        if (sourceOutSchema) {
+          const checked = checkSchemaPath(sourceOutSchema, keyPath);
+          if (checked.status === 'missing') {
+            return `invalid override: ${kind} argument "${argName}" references nonexistent result.${keyPath} on "${source.key}"`;
+          }
+          if (isTargetRequired && checked.status === 'exists' && checked.optional) {
+            return `invalid override: ${kind} required argument "${argName}" maps from optional result.${keyPath} on "${source.key}"`;
+          }
+        }
+      }
+    } else if ('from' in src && src.from === 'before') {
+      if (kind === 'snapshot') {
+        return `invalid override: snapshot argument "${argName}" cannot reference before.${src.key} (snapshot runs before itself)`;
+      }
+      if (!src.key || src.key.startsWith('.') || src.key.endsWith('.') || src.key.includes('..')) {
+        return `invalid override: ${kind} argument "${argName}" has malformed before path "${src.key}"`;
+      }
+      src.optional = !isTargetRequired;
+      if (snapOutSchema) {
+        const checked = checkSchemaPath(snapOutSchema, src.key);
+        if (checked.status === 'missing') {
+          return `invalid override: ${kind} argument "${argName}" references nonexistent before.${src.key} on snapshot "${snapshotTarget!.key}"`;
+        }
+        if (isTargetRequired && checked.status === 'exists' && checked.optional) {
+          return `invalid override: ${kind} required argument "${argName}" maps from optional before.${src.key} on snapshot "${snapshotTarget!.key}"`;
+        }
+      }
+    }
+  }
+
+  if ((kind === 'snapshot' || kind === 'check') && !isSafeAutoRead(target, all, overrides)) {
+    return `invalid override: ${kind} tool "${tpl.tool}" is not validated as read-only`;
+  }
+  return undefined;
+}
+
+function planOne(n: Named, all: Named[], overrides: ToolOverrides, override?: ToolOverrides[string]): ToolPlan {
   const plan = (p: Omit<ToolPlan, 'tool' | 'caveats'> & { caveats?: string[] }): ToolPlan => ({ tool: n.tool.name, ...(n.dispatch ? { dispatch: n.dispatch } : {}), caveats: [], ...p });
   const others = all.filter((o) => o !== n);
   const find = (verbs: Set<string> | string[], match = sameNoun) => others.find((o) => o.verb && (verbs instanceof Set ? verbs.has(o.verb) : verbs.includes(o.verb)) && match(o, n));
 
   if (override) {
-    if (override.reversibility) {
+    if (override.reversibility === 'irreversible' || override.reversibility === 'unknown' || override.reversibility === 'no-side-effects') {
       const reasons = [override.reason ?? 'declared in overrides'];
       if (override.reversibility === 'no-side-effects') return plan({ reversibility: 'reversible', strategy: 'no-side-effects', reasons });
       return plan({ reversibility: override.reversibility, strategy: 'none', reasons });
     }
     if (override.inverse) {
-      const args: Record<string, ArgSource> = {};
-      for (const [k, v] of Object.entries(override.arguments ?? {})) {
-        const m = typeof v === 'string' ? /^(args|result|before)\.(.+)$/.exec(v) : null;
-        args[k] = !m ? { value: v } : m[1] === 'result' ? { from: 'result', keys: [m[2]!] } : { from: m[1] as 'args' | 'before', key: m[2]! };
+      const args = parseOverrideArgs(override.arguments);
+      const snapshot = parseOverrideCall(override.snapshot);
+      const check = parseOverrideCall(override.check);
+      const inverseTpl: ToolCallTemplate = { tool: override.inverse, arguments: args };
+      const usesBefore = Object.values(args).some((a) => 'from' in a && a.from === 'before');
+      const checkUsesBefore = check ? Object.values(check.arguments).some((a) => 'from' in a && a.from === 'before') : false;
+      const snapshotTarget = snapshot ? findOverrideTarget(snapshot.tool, all).target : undefined;
+      const errors: string[] = [];
+      const invErr = validateOverrideCall('inverse', inverseTpl, n, all, overrides, snapshotTarget);
+      if (invErr) errors.push(invErr);
+      if (usesBefore && !snapshot) errors.push('invalid override: inverse uses before.<path> without a snapshot override');
+      if (checkUsesBefore && !snapshot) errors.push('invalid override: check uses before.<path> without a snapshot override');
+      if (snapshot) {
+        const snapErr = validateOverrideCall('snapshot', snapshot, n, all, overrides);
+        if (snapErr) errors.push(snapErr);
       }
-      return plan({ reversibility: 'reversible', strategy: 'declared', inverse: { tool: override.inverse, arguments: args }, reasons: [override.reason ?? `declared: undone by ${override.inverse}`] });
+      if (check) {
+        const chkErr = validateOverrideCall('check', check, n, all, overrides, snapshotTarget);
+        if (chkErr) errors.push(chkErr);
+      }
+      if (errors.length) {
+        return plan({ reversibility: 'unknown', strategy: 'none', reasons: errors });
+      }
+      const reversibility: Reversibility = override.compensable || override.reversibility === 'compensable' ? 'compensable' : 'reversible';
+      return plan({
+        reversibility,
+        strategy: 'declared',
+        inverse: inverseTpl,
+        ...(snapshot ? { snapshot } : {}),
+        ...(check ? { check } : {}),
+        reasons: [override.reason ?? `declared: undone by ${override.inverse}`],
+        ...(guessed(n, args) ? { caveats: [GUESS] } : {}),
+      });
+    }
+    if (override.reversibility === 'reversible' || override.reversibility === 'compensable') {
+      return plan({
+        reversibility: 'unknown',
+        strategy: 'none',
+        reasons: [`invalid override: reversibility "${override.reversibility}" requires an inverse tool`],
+      });
     }
   }
 
   const words = n.words.map(stem);
   const annotations = n.tool.annotations ?? {};
-  // The server's own read-only flag is trusted; names are checked for writes before they're taken for reads.
-  if (annotations.readOnlyHint === true) return plan({ reversibility: 'reversible', strategy: 'no-side-effects', reasons: ['the server marks it read-only'] });
-  const irreversible = words.find((w) => IRREVERSIBLE_VERBS.has(w));
-  if (irreversible) {
-    return plan({ reversibility: 'irreversible', strategy: 'none', reasons: [`"${irreversible}" has effects that can't be called back`] });
+  // Treat contradictory annotations (readOnlyHint + destructiveHint, or readOnlyHint + mutating/irreversible name)
+  // conservatively as unknown instead of trusting readOnlyHint blindly.
+  if (annotations.readOnlyHint === true) {
+    if (annotations.destructiveHint === true) {
+      return plan({
+        reversibility: 'unknown',
+        strategy: 'none',
+        reasons: [`contradictory annotations on "${n.key}": readOnlyHint and destructiveHint are both true`],
+      });
+    }
+    const contradiction = hasContradictoryWriteEvidence(n, all);
+    if (contradiction) {
+      return plan({
+        reversibility: 'unknown',
+        strategy: 'none',
+        reasons: [`contradictory readOnlyHint on "${n.key}": ${contradiction}; declare an override to trust it`],
+      });
+    }
+    return plan({ reversibility: 'reversible', strategy: 'no-side-effects', reasons: ['the server marks it read-only'] });
   }
   if (words.includes('or')) {
     return plan({ reversibility: 'unknown', strategy: 'none', reasons: [`${n.key} does one of several things, so its inverse depends on what happened; declare it in overrides`] });
   }
-  if (n.verb && READ_VERBS.has(n.verb) && annotations.readOnlyHint !== false && annotations.destructiveHint !== true) {
+  // Check unambiguous irreversible verbs anywhere in the name before accepting read-only.
+  const verbIrreversible = n.verb && (IRREVERSIBLE_VERBS.has(n.verb) || IRREVERSIBLE_VERBS.has(stem(n.verb))) ? n.verb : undefined;
+  const strongIrreversibleAnywhere = n.words.find((w) => STRONG_IRREVERSIBLE_VERBS.has(w));
+  const irreversible = verbIrreversible ?? strongIrreversibleAnywhere;
+  if (irreversible) {
+    return plan({ reversibility: 'irreversible', strategy: 'none', reasons: [`"${irreversible}" has effects that can't be called back`] });
+  }
+  // Resolve the "show" collision between READ_VERBS and ACTION_PAIRS (hide/show):
+  // treat show_* as read-only only when no matching hide tool exists on the same resource.
+  const pairedHide = n.verb === 'show' ? find(['hide']) : undefined;
+  if (n.verb && READ_VERBS.has(n.verb) && n.verbIndex === 0 && !pairedHide && annotations.readOnlyHint !== false && annotations.destructiveHint !== true) {
     return plan({ reversibility: 'reversible', strategy: 'no-side-effects', reasons: [`"${n.verb}" reads without changing anything`] });
+  }
+  // A compound `<read>_<write>...` tool (list_add_item, query_update_record, read_delete_file) is ambiguous
+  // and must be gated conservatively as unknown rather than auto-paired.
+  if (n.verbIndex > 0 && n.words[0] && READ_VERBS.has(n.words[0])) {
+    return plan({ reversibility: 'unknown', strategy: 'none', reasons: [`"${n.key}" combines "${n.words[0]}" with mutating verb "${n.verb}"`] });
   }
 
   // Moves and renames are undone by moving back.
@@ -325,11 +683,12 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
     const other = find([counterpart]);
     const args = other && mapArgs(n, other, false);
     if (other && args) {
-      // A getter for the resource (or the one it belongs to: add_issue_labels -> get_issue) shows whether the call changed anything.
+      // A validated read-only getter for the resource (or the one it belongs to: add_issue_labels -> get_issue) shows whether the call changed anything.
       const getter = others.find(
         (g) =>
           g.verb &&
           GET_VERBS.has(g.verb) &&
+          isSafeAutoRead(g, all, overrides) &&
           g.noun !== '' &&
           (getterNoun(g, n) || (n.noun.startsWith(`${g.noun} `) && showsPart(g, n.noun.slice(g.noun.length + 1)))) &&
           g.required.length > 0 &&
@@ -355,7 +714,7 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
         reversibility: 'reversible',
         strategy: 'delete-created',
         inverse: { tool: del.key, arguments: args },
-        check: checkFor(n, all, args),
+        check: checkFor(n, all, args, overrides),
         reasons: [`${del.key} deletes what it creates`],
         caveats: guessed(n, args) ? [GUESS] : [],
       });
@@ -367,7 +726,7 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
         reversibility: 'compensable',
         strategy: 'close-created',
         inverse: { tool: close.key, arguments: closeArgs },
-        check: checkFor(n, all, closeArgs),
+        check: checkFor(n, all, closeArgs, overrides),
         reasons: [`${close.key} closes what it creates (there is no delete tool)`],
         caveats: ['undo closes it; it is not deleted', ...(guessed(n, closeArgs) ? [GUESS] : [])],
       });
@@ -381,7 +740,7 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
         reversibility: 'compensable',
         strategy: 'close-created',
         inverse: { tool: updater.key, arguments: { ...updArgs, [state]: { value } } },
-        check: checkFor(n, all, updArgs),
+        check: checkFor(n, all, updArgs, overrides),
         reasons: [`${updater.key} with ${state}: "${value}" closes what it creates (there is no delete tool)`],
         caveats: [`undo sets ${state} to "${value}"; it is not deleted`, ...(guessed(n, updArgs) ? [GUESS] : [])],
       });
@@ -390,7 +749,7 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
   }
 
   if (n.verb && UPDATE_VERBS.has(n.verb)) {
-    const getter = getterFor(n, others, argNames);
+    const getter = getterFor(n, others, argNames, overrides);
     if (!getter) return plan({ reversibility: 'unknown', strategy: 'none', reasons: [`no get tool reads a ${n.noun || 'resource'} with ${n.key}'s arguments, so the old values can't be captured`] });
     const identifying = getter.required;
     const written = [...n.props].filter((p) => !identifying.includes(p));
@@ -411,7 +770,7 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
   }
 
   if (n.verb && DELETE_VERBS.has(n.verb)) {
-    const getter = getterFor(n, others, argNames);
+    const getter = getterFor(n, others, argNames, overrides);
     const create = find(CREATE_VERBS);
     const recreatable = getter && create && (!getter.out || create.required.every((p) => n.props.has(p) || p in getter.out!));
     if (getter && create && recreatable) {
@@ -436,9 +795,9 @@ function planOne(n: Named, all: Named[], override?: ToolOverrides[string]): Tool
 }
 
 /** A read of what a create made, to compare before undoing it. */
-function checkFor(n: Named, all: Named[], inverseArgs: Record<string, ArgSource>): ToolCallTemplate | undefined {
+function checkFor(n: Named, all: Named[], inverseArgs: Record<string, ArgSource>, overrides: ToolOverrides): ToolCallTemplate | undefined {
   const available = new Set([...n.props, ...Object.keys(inverseArgs)]);
-  const getter = getterFor(n, all, available);
+  const getter = getterFor(n, all, available, overrides);
   if (!getter) return undefined;
   // Where the inverse knows a value (a created id from the result), the read uses the same.
   return { tool: getter.key, arguments: Object.fromEntries(getter.required.map((r) => [r, inverseArgs[r] ?? ({ from: 'args', key: r } as ArgSource)])) };
@@ -449,10 +808,11 @@ export function planTools(tools: McpTool[], overrides: ToolOverrides = {}): Tool
   const all = tools.flatMap(parse);
   const byKey = new Map(all.map((n) => [n.key, n]));
   // Templates name actions by key (issue_write#update): turn that into the tool and its fixed dispatch argument.
+  // Fixed dispatch literal is spread LAST so no override argument can overwrite it.
   const resolveKey = (t: ToolCallTemplate | undefined): ToolCallTemplate | undefined => {
     const target = t && byKey.get(t.tool);
     if (!t || !target?.dispatch) return t;
-    return { tool: target.tool.name, arguments: { [target.dispatch.arg]: { value: target.dispatch.value }, ...t.arguments } };
+    return { tool: target.tool.name, arguments: { ...t.arguments, [target.dispatch.arg]: { value: target.dispatch.value } } };
   };
   // Reasons and caveats name actions as people and agents call them: sub_issue_write {method: "remove"}, not the internal key.
   const readable = (text: string) =>
@@ -461,7 +821,7 @@ export function planTools(tools: McpTool[], overrides: ToolOverrides = {}): Tool
       return d ? `${tool} {${d.arg}: "${d.value}"}` : m;
     });
   return all.map((n) => {
-    const p = planOne(n, all, overrides[n.key] ?? overrides[n.tool.name]);
+    const p = planOne(n, all, overrides, overrides[n.key] ?? overrides[n.tool.name]);
     return {
       ...p,
       reasons: p.reasons.map(readable),

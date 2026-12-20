@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a bug in the compiler, verifier, TypeScript/Python runtime, CLI, or MCP proxy.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! If you found a security vulnerability, please use **Security → Report a vulnerability** instead of opening a public issue (see `SECURITY.md`).
+        Please redact any API tokens, credentials, or private URLs before posting.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Compiler / analyzer (`undogen analyze` / `compile`)
+        - Verifier (`undogen verify`)
+        - TypeScript runtime (`UndoableClient` / journal)
+        - Python runtime (`UndoableClient` / `AsyncUndoableClient` / adapters)
+        - MCP server (`undogen mcp`)
+        - MCP proxy (`undogen wrap`)
+        - CLI / Reports / Diff / Lint
+        - GitHub Action
+        - Documentation / Examples
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Include the command or code snippet, and a minimal OpenAPI spec or MCP tool schema if relevant (with secrets removed).
+      placeholder: |
+        1. Run `npx undogen ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Relevant versions and platform details.
+      placeholder: |
+        - undogen version:
+        - Node.js version:
+        - Python version (if applicable):
+        - OS:
+    validations:
+      required: true

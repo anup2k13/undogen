@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest an improvement, new API shape for the compiler, runtime capability, or framework adapter.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and where does undogen fall short today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flag, API shape, or OpenAPI pattern you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: examples
+    attributes:
+      label: Example spec, tool schema, or usage (optional)
+      description: A minimal OpenAPI snippet, MCP tool schema, or code example helps make the proposal concrete.

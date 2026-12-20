@@ -1,5 +1,5 @@
 import { analyze } from './analyze.js';
-import { ConflictError, createdBinding, fillPath, getPath, idFromLocation, UndoableClient, VOLATILE_FIELDS, type CallInput, type HttpResult } from './runtime.js';
+import { ConflictError, createdBinding, fillPath, getPath, idFromLocation, UndoableClient, VOLATILE_FIELDS, type CallInput, type CapturedChildren, type HttpResult, type JournalEntry } from './runtime.js';
 import type { ApiSpec, InversePlan, Operation, RequestTemplate, Reversibility, Schema, Strategy } from './types.js';
 import { structuralPath } from './spec.js';
 import { VERSION } from './version.js';
@@ -132,7 +132,6 @@ export async function verify(options: VerifyOptions): Promise<VerifyReport> {
   const fixtures = options.fixtures ?? {};
   const seedChildren = options.seedChildren ?? true;
   const cleanup = options.cleanup ?? true;
-  const allParamNames = new Set(spec.operations.flatMap((o) => o.pathParams));
   const clientOptions = { spec, baseUrl: options.baseUrl, plans, headers: options.headers, fetch: options.fetch };
 
   const raw = new UndoableClient(clientOptions);
@@ -300,9 +299,21 @@ export async function verify(options: VerifyOptions): Promise<VerifyReport> {
       const identityChanged = Object.keys(entry.idMap ?? {}).length > 0;
       const after = await snapshot(afterPool);
 
+      const changedResources = new Set<string>();
+      for (const [resource, b] of before) {
+        const m = mid.get(resource);
+        if (!m || diffStates(new Map([[resource, b]]), new Map([[resource, m]]), { ignore }).length > 0) {
+          changedResources.add(resource);
+        } else if (Object.keys(entry.idMap ?? {}).some((p) => resource.includes(`{${p}}`))) {
+          changedResources.add(resource);
+        }
+      }
+
       const diffs = diffStates(before, after, {
         ignore,
-        identityKeys: identityChanged ? new Set(['id', ...allParamNames]) : undefined,
+        identityKeys: identityChanged ? identityKeysFor(entry) : undefined,
+        idMap: identityChanged ? entry.idMap : undefined,
+        changedResources: identityChanged ? changedResources : undefined,
       });
       const afterProbe = await probeState();
       if (afterProbe !== undefined && afterProbe < 300) {
@@ -643,12 +654,103 @@ function synthesizeValue(name: string, s: Schema): unknown {
 
 type State = Map<string, { status: number; data: unknown }>;
 
+/** ID/key fields that may legitimately change when a compensable inverse re-creates resources. */
+function identityKeysFor(entry: JournalEntry): Set<string> {
+  const idMap = entry.idMap ?? {};
+  const keys = new Set<string>(['id']);
+  const addKey = (k: string | undefined) => {
+    const leaf = k?.split('.').at(-1);
+    if (leaf) keys.add(leaf);
+  };
+  for (const param of Object.keys(idMap)) addKey(param);
+  if (entry.identity && entry.identity.param in idMap) addKey(entry.identity.responseKey);
+  const addChildren = (groups: CapturedChildren[] | undefined) => {
+    for (const g of groups ?? []) {
+      if (g.plan.param in idMap) {
+        addKey(g.plan.param);
+        addKey(g.plan.idKey);
+      }
+      for (const nested of g.itemChildren ?? []) addChildren(nested);
+    }
+  };
+  addChildren(entry.children);
+  return keys;
+}
+
+function singularWord(w: string): string {
+  const lower = w.toLowerCase();
+  if (lower.length > 3 && lower.endsWith('ies')) return lower.slice(0, -3) + 'y';
+  if (lower.length > 3 && lower.endsWith('s') && !lower.endsWith('ss')) return lower.slice(0, -1);
+  return lower;
+}
+
+/** Last static collection noun of a resource snapshot key like `GET /projects/{projectId}/comments` -> `comment`. */
+function resourceCollectionNoun(resource: string): string | undefined {
+  const pathPart = resource.replace(/^[A-Z]+\s+/, '').split('?')[0] ?? '';
+  const staticSegs = pathPart
+    .split('/')
+    .filter((s) => s.length > 0 && !s.startsWith('{'));
+  const last = staticSegs.at(-1);
+  return last ? singularWord(last) : undefined;
+}
+
+/** Noun prefix of a parameter like `projectId` / `todo_id` -> `project` / `todo` (undefined for generic `id`). */
+function paramNoun(param: string): string | undefined {
+  const cleaned = param.replace(/(?:_|-)?(?:id|uuid|gid|number|key)$/i, '');
+  if (!cleaned) return undefined;
+  return singularWord(cleaned.replace(/[^a-z0-9]/gi, ''));
+}
+
+/** Build per-field `newId -> oldId` maps scoped to one specific resource snapshot key (never flattened across unrelated resources). */
+function scopedRemapForResource(
+  resource: string,
+  idMap: Record<string, Record<string, string | number>>,
+  identityKeys?: Set<string>,
+): Map<string, Map<string, string | number>> {
+  const perField = new Map<string, Map<string, string | number>>();
+  const resNoun = resourceCollectionNoun(resource);
+  const addMapping = (field: string, mapping: Record<string, string | number>) => {
+    let fieldMap = perField.get(field);
+    if (!fieldMap) {
+      fieldMap = new Map<string, string | number>();
+      perField.set(field, fieldMap);
+    }
+    for (const [oldId, newId] of Object.entries(mapping)) {
+      fieldMap.set(String(newId), oldId);
+    }
+  };
+  for (const [param, mapping] of Object.entries(idMap)) {
+    const pNoun = paramNoun(param);
+    const matchesResource = !pNoun || !resNoun || pNoun === resNoun || resource.includes(`{${param}}`);
+    // Direct parameter field (e.g. `projectId` inside a child comment) is allowed on matching resources or descendants under `{projectId}`.
+    if (matchesResource) {
+      addMapping(param, mapping);
+      // Generic `id` (or response key) only maps on the resource that owns this parameter (not unrelated probes like `/users`).
+      if (!pNoun || !resNoun || pNoun === resNoun) {
+        addMapping('id', mapping);
+        for (const k of identityKeys ?? []) {
+          const kNoun = paramNoun(k);
+          if (!kNoun || !pNoun || kNoun === pNoun) addMapping(k, mapping);
+        }
+      }
+    }
+  }
+  return perField;
+}
+
 /** Compare two snapshots and return every leaf-level difference. */
 export function diffStates(
   before: State,
   after: State,
-  opts: { ignore: Set<string>; identityKeys?: Set<string> },
+  opts: {
+    ignore: Set<string>;
+    identityKeys?: Set<string>;
+    idMap?: Record<string, Record<string, string | number>>;
+    /** Resources observed to change during the operation (untouched resources never receive identity remapping). */
+    changedResources?: Set<string>;
+  },
 ): StateDiff[] {
+  const hasExplicitIdMap = !!opts.idMap && Object.keys(opts.idMap).length > 0;
   const diffs: StateDiff[] = [];
   for (const [resource, b] of before) {
     const a = after.get(resource);
@@ -657,24 +759,85 @@ export function diffStates(
       diffs.push({ resource, path: 'status', before: b.status, after: a.status });
       continue;
     }
-    deepDiff(normalize(b.data, opts), normalize(a.data, opts), '$', (path, x, y) =>
+    const allowRemapForResource = !opts.changedResources || opts.changedResources.has(resource);
+    const fieldRemaps =
+      allowRemapForResource && hasExplicitIdMap ? scopedRemapForResource(resource, opts.idMap!, opts.identityKeys) : undefined;
+    const effectiveIdentityKeys = allowRemapForResource ? opts.identityKeys : undefined;
+    const bNorm = normalize(b.data, {
+      ignore: opts.ignore,
+      identityKeys: effectiveIdentityKeys,
+      fieldRemaps: hasExplicitIdMap ? (fieldRemaps ?? new Map()) : undefined,
+      side: 'before',
+    });
+    const aNorm = normalize(a.data, {
+      ignore: opts.ignore,
+      identityKeys: effectiveIdentityKeys,
+      fieldRemaps: hasExplicitIdMap ? (fieldRemaps ?? new Map()) : undefined,
+      side: 'after',
+    });
+    deepDiff(bNorm, aNorm, '$', (path, x, y) =>
       diffs.push({ resource, path, before: x, after: y }),
     );
   }
   return diffs;
 }
 
-function normalize(value: unknown, opts: { ignore: Set<string>; identityKeys?: Set<string> }): unknown {
+const TOP_ENVELOPE_KEYS = new Set(['data', 'items', 'results']);
+
+/**
+ * Normalize a snapshot value for comparison.
+ * - `ignore` applies at every depth (timestamps, etags, etc.).
+ * - When `fieldRemaps` is provided (scoped per resource + field from `entry.idMap`), ONLY matching top-level
+ *   identity fields on affected resources are translated on the `after` snapshot; every untouched resource,
+ *   unrelated probe, and unmapped sibling keeps its exact original identity intact.
+ * - Without `fieldRemaps`, `identityKeys` applies only to the top-level resource object (preserving nested `owner.id`).
+ * - Multiset array sorting applies ONLY to the top-level resource collection array, preserving nested array order.
+ */
+function normalize(
+  value: unknown,
+  opts: {
+    ignore: Set<string>;
+    identityKeys?: Set<string>;
+    fieldRemaps?: Map<string, Map<string, string | number>>;
+    side?: 'before' | 'after';
+  },
+  depth = 0,
+  allowTopIdentity = true,
+): unknown {
   if (Array.isArray(value)) {
-    const items = value.map((v) => normalize(v, opts));
-    // Without stable identities, order is meaningless: compare as a multiset.
-    return opts.identityKeys ? items.sort((x, y) => stable(x).localeCompare(stable(y))) : items;
+    const canNormalizeElements = !!opts.identityKeys && allowTopIdentity && depth === 0;
+    const items = value.map((v) => normalize(v, opts, depth + 1, canNormalizeElements));
+    return canNormalizeElements ? items.sort((x, y) => stable(x).localeCompare(stable(y))) : items;
   }
   if (value && typeof value === 'object') {
+    const entries = Object.entries(value);
+    const isSingleEnvelope =
+      depth === 0 &&
+      entries.length === 1 &&
+      TOP_ENVELOPE_KEYS.has(entries[0]![0]) &&
+      entries[0]![1] !== null &&
+      typeof entries[0]![1] === 'object';
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (opts.ignore.has(k) || opts.identityKeys?.has(k)) continue;
-      out[k] = normalize(v, opts);
+    for (const [k, v] of entries) {
+      if (opts.ignore.has(k)) continue;
+      if (allowTopIdentity && opts.identityKeys?.has(k)) {
+        if (opts.fieldRemaps) {
+          const remap = opts.fieldRemaps.get(k);
+          if (opts.side === 'after' && remap && (typeof v === 'string' || typeof v === 'number') && remap.has(String(v))) {
+            const mapped = remap.get(String(v));
+            out[k] = typeof v === 'number' && typeof mapped === 'string' && /^-?\d+$/.test(mapped) ? Number(mapped) : mapped;
+            continue;
+          }
+          out[k] = v;
+          continue;
+        }
+        continue;
+      }
+      if (isSingleEnvelope) {
+        out[k] = normalize(v, opts, 0, allowTopIdentity);
+      } else {
+        out[k] = normalize(v, opts, depth + 1, false);
+      }
     }
     return out;
   }

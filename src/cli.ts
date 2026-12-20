@@ -7,8 +7,9 @@ import { analyze } from './analyze.js';
 import { annotate, toArazzo, toBundle } from './export.js';
 import { initFiles, mergeKeepingExisting } from './init.js';
 import { learn } from './learn.js';
-import { analysisToHtml, c, formatAnalysis, formatResultLine, formatSummary, redactReport, toBadge, toHtml, toJUnit, toMarkdown, toSarif } from './report.js';
-import { FileJournalStore, UndoableClient } from './runtime.js';
+import { redactConflicts, redactJournalEntry, redactUndoPlan } from './redact.js';
+import { analysisToHtml, c, formatAnalysis, formatResultLine, formatSummary, maskSecrets, redactReport, redactResult, toBadge, toHtml, toJUnit, toMarkdown, toSarif } from './report.js';
+import { FileJournalStore, parseDurationMs, UndoableClient, UndoError, type ResolutionKind, type UndoPlan } from './runtime.js';
 import { loadSpec } from './spec.js';
 import { describeEntry } from './tools.js';
 import type { ApiSpec, Declaration } from './types.js';
@@ -26,8 +27,8 @@ ${c.bold('Usage')}
   undogen wrap     [--journal <file>] -- <cmd...>  Put undo in front of another MCP server (experimental; --analyze, --undo)
                    or --url <https://…> [--header "authorization: Bearer …"] for one reached over HTTP;
                    --verify <fixtures.json> proves each undo against a sandbox server
-  undogen undo     <spec> --base-url <url> --journal <file> [--seq n | --all | --session id]
-  undogen journal  --journal <file> [--session id] [--json]  Show a persisted journal (--compact rewrites it smaller)
+  undogen undo     <spec> --base-url <url> --journal <file> [--seq n | --all | --session id] [--dry-run] [--json]
+  undogen journal  --journal <file> [--session id] [--json]  Show a persisted journal (--compact, --resolve, --prune)
   undogen learn    <spec> --base-url <url> --out <overrides.json>   Find id bindings for unknown creates by experiment
   undogen init     <spec> [--from-report report.json]               Write starter overrides.json and fixtures.json
   undogen annotate <spec> [-o <file>]              Write x-undogen declarations and OpenAPI links into the spec
@@ -81,6 +82,12 @@ ${c.bold('undo')}
   --after <n>            Undo everything after entry n (a checkpoint), newest first
   --session <id>         undo: everything one session (one agent run) did; journal: show only that session
   --force                Undo even if someone changed the data since       --cascade   Undo dependent entries first
+  --dry-run              Preview the undo plan without making any writes (supports --json)
+
+${c.bold('journal')}
+  --compact              Rewrite the journal smaller (latest version of each entry, dropping voided calls)
+  --resolve <seq>        Reconcile an unresolved pending/unknown entry with --as <confirmed|void|undone> [--note "..."]
+  --prune                Safely remove eligible settled entries (--older-than <dur>, --keep-last <n>, --include-irreversible, --dry-run)
 
 Exit codes: 0 ok, 1 an inverse failed verification (or an undo failed), 2 usage or setup error.
 `;
@@ -119,6 +126,14 @@ const OPTIONS = {
   all: { type: 'boolean' },
   force: { type: 'boolean' },
   cascade: { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
+  resolve: { type: 'string' },
+  as: { type: 'string' },
+  note: { type: 'string' },
+  prune: { type: 'boolean' },
+  'older-than': { type: 'string' },
+  'keep-last': { type: 'string' },
+  'include-irreversible': { type: 'boolean' },
   out: { type: 'string', short: 'o' },
   'from-report': { type: 'string' },
   'fixtures-out': { type: 'string' },
@@ -186,9 +201,102 @@ async function write(file: string, text: string) {
 
 function positiveInt(value: string | undefined, flag: string): number | undefined {
   if (value === undefined) return undefined;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1) throw new UsageError(`${flag} must be a whole number of at least 1`);
+  const trimmed = value.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) throw new UsageError(`${flag} must be a whole number of at least 1`);
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n)) throw new UsageError(`${flag} is out of range`);
   return n;
+}
+
+function nonNegativeInt(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^(?:0|[1-9][0-9]*)$/.test(trimmed)) throw new UsageError(`${flag} must be a whole number of at least 0`);
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n)) throw new UsageError(`${flag} is out of range`);
+  return n;
+}
+
+function formatUndoPlan(plan: UndoPlan): void {
+  const safePlan = redactUndoPlan(plan);
+  if (!safePlan.steps.length) {
+    console.log('  nothing to undo');
+    return;
+  }
+  for (const step of safePlan.steps) {
+    const icon =
+      step.status === 'ready'
+        ? c.green('↺')
+        : step.status === 'noop' || step.status === 'already-undone'
+          ? c.dim('–')
+          : c.red('✗');
+    const tag = step.cascade ? c.dim(' [cascade]') : '';
+    const op = step.operationId || '(missing)';
+    const detail = step.inverse
+      ? `${step.inverse.method.toUpperCase()} ${step.inverse.path}`
+      : step.reason ?? '';
+    console.log(`  ${icon} #${String(step.seq).padEnd(4)} ${step.status.padEnd(22)} ${op}${tag}${detail ? `  ${detail}` : ''}`);
+    if (step.inverse && step.reason) console.log(c.dim(`        ${step.reason}`));
+    for (const conflict of redactConflicts(step.conflicts ?? [])) {
+      console.log(c.dim(`        conflict ${conflict.field}: expected ${JSON.stringify(conflict.expected)}, found ${JSON.stringify(conflict.actual)}`));
+    }
+    if (step.dependents?.length) {
+      console.log(c.dim(`        dependents: ${step.dependents.map((d) => `#${d.seq} ${d.operationId} (session ${d.session})`).join(', ')}`));
+    }
+    for (const w of step.warnings ?? []) console.log(c.yellow(`        ⚠ ${w}`));
+  }
+  console.log(`\n  dry run: ${safePlan.ready} ready · ${safePlan.noop} noop · ${safePlan.blocked} blocked`);
+}
+
+/** Command-specific allowlist so incompatible flags are rejected with exit 2 instead of silently falling through. */
+const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
+  analyze: new Set(['json', 'html', 'overrides', 'restore-children', 'trust-refs']),
+  verify: new Set([
+    'base-url', 'overrides', 'fixtures', 'ignore', 'only', 'header', 'report', 'junit', 'sarif', 'redact',
+    'strict', 'scoped-only', 'check-conflicts', 'keep', 'no-seed', 'concurrency', 'max-pages', 'restore-children', 'trust-refs',
+  ]),
+  mcp: new Set([
+    'base-url', 'overrides', 'only', 'header', 'restore-children', 'journal', 'irreversible', 'no-reads', 'tags', 'compact', 'trust-refs',
+  ]),
+  wrap: new Set([
+    'url', 'header', 'journal', 'overrides', 'irreversible', 'analyze', 'json', 'undo', 'verify',
+    'all', 'seq', 'after', 'session', 'force', 'cascade',
+  ]),
+  undo: new Set([
+    'base-url', 'overrides', 'header', 'restore-children', 'journal', 'seq', 'after', 'session', 'all',
+    'force', 'cascade', 'dry-run', 'json', 'redact', 'trust-refs',
+  ]),
+  journal: new Set([
+    'journal', 'session', 'json', 'compact', 'resolve', 'as', 'note', 'force', 'prune',
+    'older-than', 'keep-last', 'include-irreversible', 'dry-run', 'redact',
+  ]),
+  learn: new Set(['base-url', 'overrides', 'fixtures', 'only', 'header', 'out', 'restore-children', 'trust-refs']),
+  init: new Set(['overrides', 'from-report', 'fixtures-out', 'overrides-out', 'restore-children', 'trust-refs']),
+  annotate: new Set(['overrides', 'out', 'no-links', 'overwrite', 'restore-children', 'trust-refs']),
+  arazzo: new Set(['overrides', 'out', 'restore-children', 'trust-refs']),
+  compile: new Set(['overrides', 'out', 'restore-children', 'trust-refs']),
+  types: new Set(['overrides', 'out', 'restore-children', 'trust-refs']),
+  diff: new Set(['overrides', 'restore-children', 'trust-refs', 'json', 'markdown', 'fail-on']),
+  lint: new Set(['overrides', 'restore-children', 'trust-refs', 'json', 'fail-on', 'all']),
+};
+
+function validateCommandFlags(command: string, values: Values): void {
+  const allowed = COMMAND_ALLOWED_FLAGS[command];
+  if (!allowed) return;
+  for (const [key, val] of Object.entries(values)) {
+    if (key === 'help' || key === 'version' || val === undefined) continue;
+    if (Array.isArray(val) && val.length === 0) continue;
+    if (key === 'dry-run' && !allowed.has(key)) {
+      throw new UsageError(
+        command === 'wrap'
+          ? '--dry-run is not supported for wrap (no upstream calls were made)'
+          : `--dry-run is only supported for \`undogen undo\` and \`undogen journal --prune\` (not \`${command}\`)`,
+      );
+    }
+    if (!allowed.has(key)) {
+      throw new UsageError(`--${key} is not supported for \`undogen ${command}\``);
+    }
+  }
 }
 
 function needBaseUrl(values: Values): string {
@@ -207,10 +315,11 @@ async function main(argv: string[]) {
   const [command, specPath] = positionals;
   if (values.url && !wrapping) throw new UsageError('--url is only for wrap (did you mean --base-url?)');
   if (wrapping && !values.help) {
+    validateCommandFlags('wrap', values);
     if (positionals.length > 1) throw new UsageError(`wrap takes the server's command after --, e.g. undogen wrap -- ${positionals.slice(1).join(' ')}`);
     const { runWrap, WrapUsageError } = await import('./wrap/cli.js');
     try {
-      process.exitCode = await runWrap({ ...values, headers: headersOf(values) }, dashes === -1 ? [] : argv.slice(dashes + 1));
+      process.exitCode = await runWrap({ ...values, dryRun: values['dry-run'], headers: headersOf(values) }, dashes === -1 ? [] : argv.slice(dashes + 1));
     } catch (err) {
       if (err instanceof WrapUsageError) throw new UsageError(err.message);
       throw err;
@@ -221,11 +330,84 @@ async function main(argv: string[]) {
     console.log(HELP);
     return process.exit(command || values.help ? 0 : 2);
   }
+  validateCommandFlags(command, values);
 
   if (values.session !== undefined && !values.session.trim()) throw new UsageError('--session needs a session id (see undogen journal)');
   if (command === 'journal') {
     if (!values.journal) throw new UsageError('journal needs --journal <file>');
+    if (values.as !== undefined && values.resolve === undefined) throw new UsageError('--as requires --resolve <seq>');
+    if (values.note !== undefined && values.resolve === undefined) throw new UsageError('--note requires --resolve <seq>');
+    if (values.force && values.resolve === undefined) throw new UsageError('--force on journal requires --resolve <seq>');
+    if (values.redact && !values.json) throw new UsageError('--redact on journal requires --json');
+    if (
+      values['older-than'] !== undefined ||
+      values['keep-last'] !== undefined ||
+      values['include-irreversible']
+    ) {
+      if (!values.prune) throw new UsageError('--older-than, --keep-last, and --include-irreversible require --prune');
+    }
+    if (values['dry-run'] && !values.prune) throw new UsageError('--dry-run on journal requires --prune');
+
+    if (values.resolve !== undefined) {
+      if (values.compact || values.prune || values.session !== undefined) {
+        throw new UsageError('--resolve cannot be combined with --compact, --prune, or --session');
+      }
+      const seq = positiveInt(values.resolve, '--resolve')!;
+      const as = values.as;
+      if (!as || !['confirmed', 'void', 'undone'].includes(as)) {
+        throw new UsageError('--resolve requires --as <confirmed|void|undone>');
+      }
+      if (!existsSync(values.journal)) throw new UsageError(`No journal at ${values.journal}`);
+      const store = new FileJournalStore(values.journal);
+      try {
+        const entry = await store.resolve(seq, as as ResolutionKind, { note: values.note, force: values.force });
+        if (values.json) {
+          const out = values.redact ? redactJournalEntry(entry as unknown as Record<string, unknown>) : entry;
+          console.log(JSON.stringify(out, null, 2));
+        } else {
+          console.log(`  #${entry.seq} resolved as ${as}${values.note ? ` (${values.note})` : ''}`);
+        }
+      } catch (err) {
+        if (err instanceof UndoError) {
+          console.error(c.red(`  ✗ ${err.message}`));
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (values.prune) {
+      if (values.compact || values.session !== undefined) {
+        throw new UsageError('--prune cannot be combined with --compact, --resolve, or --session');
+      }
+      let olderThanMs: number | undefined;
+      if (values['older-than'] !== undefined) {
+        try {
+          olderThanMs = parseDurationMs(values['older-than']);
+        } catch (err) {
+          throw new UsageError((err as Error).message);
+        }
+      }
+      const keepLast = nonNegativeInt(values['keep-last'], '--keep-last');
+      if (!existsSync(values.journal)) throw new UsageError(`No journal at ${values.journal}`);
+      const result = await new FileJournalStore(values.journal).prune({
+        olderThanMs,
+        keepLast,
+        includeIrreversible: values['include-irreversible'],
+        dryRun: values['dry-run'],
+      });
+      if (values.json) console.log(JSON.stringify(result, null, 2));
+      else {
+        const verb = values['dry-run'] ? 'dry run — would prune' : 'pruned';
+        console.log(`  ${values.journal}: ${verb} ${result.pruned} (${result.before} lines -> ${result.after} kept, ${result.protected} protected)`);
+      }
+      return;
+    }
+
     if (values.compact && values.session !== undefined) throw new UsageError('--compact rewrites the whole journal: it takes no --session');
+    if (values.compact && values.json) throw new UsageError('--compact cannot be combined with --json');
     if (values.compact) {
       const { before, after } = await new FileJournalStore(values.journal).compact();
       return console.log(`  ${values.journal}: ${before} lines -> ${after} entries`);
@@ -236,7 +418,10 @@ async function main(argv: string[]) {
     const order = [...new Set(filtered.map((e) => e.session))];
     const entries = order.flatMap((s) => filtered.filter((e) => e.session === s));
     const isTool = (e: unknown): e is ToolEntry => (e as { kind?: string }).kind === 'tool';
-    if (values.json) return console.log(JSON.stringify(filtered, null, 2)); // in seq order, as python -m undogen prints it
+    if (values.json) {
+      const out = values.redact ? filtered.map((e) => redactJournalEntry(e as unknown as Record<string, unknown>)) : filtered;
+      return console.log(JSON.stringify(out, null, 2)); // in seq order, as python -m undogen prints it
+    }
     if (!entries.length) return console.log(values.session !== undefined ? `  (no entries for session ${values.session})` : '  (empty journal)');
     let session: string | undefined;
     for (const e of entries) {
@@ -252,8 +437,8 @@ async function main(argv: string[]) {
       const status = (cutOff ? (e.outcome === 'pending' ? 'no result' : 'cut off') : e.status).padEnd(9);
       if (isTool(e)) {
         // Written by `undogen wrap`: a tool call and the tool call that undoes it.
-        const undo = e.inverse ? `${e.inverse.tool} ${JSON.stringify(e.inverse.arguments)}` : `(none${e.inverseError && !cutOff ? `: ${e.inverseError}` : ''})`;
-        console.log(color(`  #${String(e.seq).padEnd(4)} ${status} ${e.tool.padEnd(28)} ${JSON.stringify(e.arguments).slice(0, 40).padEnd(40)} ↺ ${undo}`));
+        const undo = e.inverse ? `${e.inverse.tool} ${JSON.stringify(maskSecrets(e.inverse.arguments))}` : `(none${e.inverseError && !cutOff ? `: ${e.inverseError}` : ''})`;
+        console.log(color(`  #${String(e.seq).padEnd(4)} ${status} ${e.tool.padEnd(28)} ${JSON.stringify(maskSecrets(e.arguments)).slice(0, 40).padEnd(40)} ↺ ${undo}`));
       } else {
         const d = describeEntry(e);
         console.log(color(`  #${String(d.seq).padEnd(4)} ${status} ${d.operationId.padEnd(28)} ${d.request.padEnd(40)} ↺ ${d.undo ?? '(none)'}`));
@@ -290,6 +475,18 @@ async function main(argv: string[]) {
       failOn === 'any' ? s.regressed + s.improved + s.inverseChanged + s.added + s.removed > 0 : false;
     if (fail) process.exitCode = 1;
     return;
+  }
+
+  if (command === 'undo') {
+    if (values.json && !values['dry-run']) throw new UsageError('--json on undo requires --dry-run');
+    if (values.redact && !values['dry-run']) throw new UsageError('--redact on undo requires --dry-run');
+    if ([values.seq !== undefined, !!values.all, values.after !== undefined, values.session !== undefined].filter(Boolean).length > 1) {
+      throw new UsageError('use one of --seq, --all, --after and --session');
+    }
+    positiveInt(values.seq, '--seq');
+    nonNegativeInt(values.after, '--after');
+    if (!values.journal) throw new UsageError('undo needs --journal <file> (written by `undogen mcp --journal` or FileJournalStore)');
+    if (!existsSync(values.journal)) throw new UsageError(`No journal at ${values.journal}`);
   }
 
   if (!specPath) throw new UsageError(`${command} needs a <spec>. Try --help.`);
@@ -335,10 +532,10 @@ async function main(argv: string[]) {
         maxPages: positiveInt(values['max-pages'], '--max-pages'),
         ignoreFields: [...DEFAULT_IGNORED_FIELDS, ...(list(values.ignore) ?? [])],
         only: ops.map((o) => o.id),
-        onResult: (r) => console.log(formatResultLine(r, idW, pathW)),
+        onResult: (r) => console.log(formatResultLine(redactResult(r, { all: values.redact }), idW, pathW)),
       });
-      console.log(formatSummary(raw));
       const report = redactReport(raw, { all: values.redact });
+      console.log(formatSummary(report));
 
       if (values.report) {
         await mkdir(values.report, { recursive: true });
@@ -360,7 +557,7 @@ async function main(argv: string[]) {
         console.log(c.dim(`  SARIF written to ${values.sarif}`));
       }
       if (values.report || values.junit || values.sarif) console.log('');
-      if (report.summary.failed > 0 || (values.strict && report.summary.inconclusive > 0)) process.exitCode = 1;
+      if (report.summary.failed > 0 || report.summary.error > 0 || (values.strict && report.summary.inconclusive > 0)) process.exitCode = 1;
       return;
     }
 
@@ -394,11 +591,18 @@ async function main(argv: string[]) {
       if ([values.seq !== undefined, !!values.all, values.after !== undefined, values.session !== undefined].filter(Boolean).length > 1) {
         throw new UsageError('use one of --seq, --all, --after and --session');
       }
-      if (values.all || values.after || values.session !== undefined) {
-        const after = values.after !== undefined ? Number(values.after) : undefined;
-        if (after !== undefined && !Number.isInteger(after)) throw new UsageError('--after must be a number');
+      if (values.all || values.after !== undefined || values.session !== undefined) {
+        const after = nonNegativeInt(values.after, '--after');
         if (values.session && !client.journal.some((e) => e.session === values.session)) {
           throw new UsageError(`No entries for session ${values.session} in ${values.journal} (see undogen journal)`);
+        }
+        if (values['dry-run']) {
+          const plan = await client.planUndoAll({ ...opts, after, session: values.session });
+          const outPlan = redactUndoPlan(plan);
+          if (values.json) console.log(JSON.stringify(outPlan, null, 2));
+          else formatUndoPlan(outPlan);
+          if (!plan.ok) process.exitCode = 1;
+          return;
         }
         const { undone, failed } = await client.undoAll({ ...opts, after, session: values.session });
         if (!undone.length && !failed.length) console.log('  nothing to undo');
@@ -407,8 +611,15 @@ async function main(argv: string[]) {
         if (failed.length) process.exitCode = 1;
         return;
       }
-      const seq = values.seq ? Number(values.seq) : undefined;
-      if (values.seq && !Number.isInteger(seq)) throw new UsageError('--seq must be a number');
+      const seq = positiveInt(values.seq, '--seq');
+      if (values['dry-run']) {
+        const plan = await client.planUndo(seq, opts);
+        const outPlan = redactUndoPlan(plan);
+        if (values.json) console.log(JSON.stringify(outPlan, null, 2));
+        else formatUndoPlan(outPlan);
+        if (!plan.ok) process.exitCode = 1;
+        return;
+      }
       try {
         // Resolve the target first, the way undo() does, so we report the entry that was undone.
         const target = seq !== undefined ? client.journal.find((x) => x.seq === seq) : [...client.journal].reverse().find((x) => x.status !== 'undone');

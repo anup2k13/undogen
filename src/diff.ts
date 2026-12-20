@@ -1,7 +1,7 @@
 import type { Analysis, InversePlan, Reversibility } from './types.js';
 
-/** Higher is better: what an agent can rely on. Unknown ranks above irreversible only in that it might be fixed by a declaration. */
-const RANK: Record<Reversibility, number> = { reversible: 3, compensable: 2, unknown: 1, irreversible: 0 };
+/** Higher is better: what an agent can rely on. Unknown and irreversible are both gated (non-undoable). */
+const RANK: Record<Reversibility, number> = { reversible: 2, compensable: 1, unknown: 0, irreversible: 0 };
 
 export type ChangeKind = 'regressed' | 'improved' | 'inverse-changed';
 
@@ -33,7 +33,7 @@ const brief = (p: InversePlan) => ({ reversibility: p.reversibility, strategy: p
  * Compare the compiled plans of two versions of an API. Operations are matched
  * by operationId, falling back to method + path when an id was renamed.
  * A change is a regression when an operation becomes harder to undo
- * (reversible → compensable → unknown → irreversible).
+ * (reversible → compensable → unknown/irreversible).
  */
 export function diffAnalyses(before: Analysis, after: Analysis): AnalysisDiff {
   const key = (p: InversePlan) => `${p.method} ${p.path}`;

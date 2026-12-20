@@ -13,6 +13,7 @@ import {
   ReplayInProgressError,
   RequestCutOffError,
   UndoableClient,
+  UndoError,
   type ApiSpec,
   type ClientOptions,
 } from '../src/index.js';
@@ -726,8 +727,9 @@ describe('journal compaction', () => {
     const id = idOf(await client.call('createTodo', { body: { title: 'x' } }));
     await client.call('updateTodo', { params: { todoId: id }, body: { title: 'y' } });
     await client.undoAll();
-    expect((await readFile(path, 'utf8')).trim().split('\n')).toHaveLength(4);
-    expect(await new FileJournalStore(path).compact()).toEqual({ before: 4, after: 2 });
+    // 2 creates + 2 persistent undo-claim + 2 pre-send sending + 2 settled undone = 8 versions before compaction.
+    expect((await readFile(path, 'utf8')).trim().split('\n')).toHaveLength(8);
+    expect(await new FileJournalStore(path).compact()).toEqual({ before: 8, after: 2 });
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     const reopened = await UndoableClient.open({ spec, baseUrl: server.url, store: new FileJournalStore(path) });
     expect(reopened.journal.map((e) => [e.seq, e.status])).toEqual([[1, 'undone'], [2, 'undone']]);
@@ -963,5 +965,124 @@ describe('review fixes (round 2)', () => {
     const reopened = await UndoableClient.open(opts);
     expect(reopened.journal[1]!.request.body).toBeUndefined();
     await expect(reopened.undo(1)).rejects.toBeInstanceOf(DependencyError);
+  });
+
+  it('fails fast on allowIrreversible: false without locking or writing pending/void lines', async () => {
+    const path = join(dir, 'fail-fast.jsonl');
+    let updateCalls = 0;
+    const inner = new FileJournalStore(path);
+    const spyStore = {
+      load: () => inner.load(),
+      save: (e: Parameters<typeof inner.save>[0]) => inner.save(e),
+      update: <T>(fn: Parameters<typeof inner.update<T>>[0]) => {
+        updateCalls++;
+        return inner.update(fn);
+      },
+    };
+    const client = await UndoableClient.open({ spec, baseUrl: server.url, store: spyStore });
+    await expect(client.call('sendReminder', { params: { todoId: 't1' } })).rejects.toThrow(/Refusing to run sendReminder/);
+    expect(updateCalls).toBe(0);
+    expect(client.journal).toEqual([]);
+    const { existsSync } = await import('node:fs');
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('voids an irreversible call if headers() or beforeRequest() throws before send', async () => {
+    const path = join(dir, 'pre-send-fail.jsonl');
+    const { readFile } = await import('node:fs/promises');
+    const client = await UndoableClient.open({
+      spec,
+      baseUrl: server.url,
+      allowIrreversible: true,
+      store: new FileJournalStore(path),
+      headers: async () => {
+        throw new Error('token refresh failed');
+      },
+    });
+    const err = await client.call('sendReminder', { params: { todoId: 't1' } }).catch((e: Error) => e);
+    expect((err as Error).message).toBe('token refresh failed');
+    expect(err).not.toBeInstanceOf(RequestCutOffError);
+    expect(await new FileJournalStore(path).load()).toEqual([]);
+    const rawLines = (await readFile(path, 'utf8')).trim().split('\n').map((l) => JSON.parse(l) as { outcome?: string });
+    expect(rawLines.map((l) => l.outcome)).toEqual(['pending', 'void']);
+
+    const client2 = await UndoableClient.open({
+      spec,
+      baseUrl: server.url,
+      allowIrreversible: true,
+      store: new FileJournalStore(join(dir, 'pre-send-fail-2.jsonl')),
+      beforeRequest: () => {
+        throw new Error('signing failed');
+      },
+    });
+    const err2 = await client2.call('sendReminder', { params: { todoId: 't2' } }).catch((e: Error) => e);
+    expect((err2 as Error).message).toBe('signing failed');
+    expect(err2).not.toBeInstanceOf(RequestCutOffError);
+    expect(client2.journal).toEqual([]);
+  });
+
+  it('guards against concurrent in-process undo() calls on the same seq', async () => {
+    let deleteCount = 0;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const entered = new Promise<void>((r) => (started = r));
+    const f: typeof fetch = async (input, init) => {
+      if (init?.method === 'DELETE') {
+        deleteCount++;
+        started();
+        await gate;
+      }
+      return fetch(input, init);
+    };
+    const client = newClient({ fetch: f });
+    await client.call('createTodo', { body: { title: 'once' } });
+    const first = client.undo(1);
+    await entered;
+    const second = await client.undo(1).catch((e: Error) => e);
+    expect(second).toBeInstanceOf(UndoError);
+    expect((second as Error).message).toMatch(/already being undone/);
+    release();
+    await first;
+    expect(deleteCount).toBe(1);
+  });
+
+  it('minimal journal hashes non-envelope nested objects whole so concurrent nested key additions conflict, and keeps memory full across refresh', async () => {
+    const { createServer } = await import('node:http');
+    const user: { id: string; name: string; settings: Record<string, unknown> } = {
+      id: 'u1',
+      name: 'ann',
+      settings: { theme: 'dark' },
+    };
+    const srv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      if (req.method === 'PATCH') Object.assign(user, JSON.parse(Buffer.concat(chunks).toString()));
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(user));
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const s = parseSpec({
+      openapi: '3.0.3',
+      info: { title: 'x', version: '1' },
+      paths: { '/users/{id}': { get: { operationId: 'getUser', responses: {} }, patch: { operationId: 'patchUser', responses: {} } } },
+    });
+    try {
+      const path = join(dir, 'minimal-nested.jsonl');
+      const opts = { spec: s, baseUrl: `http://127.0.0.1:${(srv.address() as import('node:net').AddressInfo).port}`, store: new FileJournalStore(path), journalDetail: 'minimal' as const };
+      const c = await UndoableClient.open(opts);
+      await c.call('patchUser', { params: { id: 'u1' }, body: { settings: { theme: 'light' } } });
+      await c.refresh();
+      // Memory stays full even after merging/refreshing from disk.
+      expect(c.journal[0]!.request.body).toEqual({ settings: { theme: 'light' } });
+
+      // Someone adds a new key inside the non-envelope `settings` object.
+      user.settings = { theme: 'light', admin: true };
+      const reopened = await UndoableClient.open(opts);
+      const err = await reopened.undo(1).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(ConflictError);
+      expect((err as ConflictError).conflicts.map((x) => x.field)).toEqual(['settings']);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
   });
 });

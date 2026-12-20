@@ -28,7 +28,7 @@ describe('verify against the demo Todo API', () => {
     expect(r.diffs).toContainEqual({
       resource: 'GET /todos/{todoId}/comments',
       path: '$[0]',
-      before: { text: 'Looks good to me' },
+      before: expect.objectContaining({ text: 'Looks good to me' }),
       after: undefined,
     });
   });
@@ -267,5 +267,207 @@ describe('nextLink boundaries', () => {
     const { nextLink } = await import('../src/verify.js');
     expect(nextLink('<https://h/v10/items?page=2>; rel="next"', 'https://h/v1')).toBeUndefined();
     expect(nextLink('<https://h/v1/items?page=2>; rel="next"', 'https://h/v1')).toBe('/items?page=2');
+  });
+});
+
+describe('compensable identityKeys', () => {
+  it('does not strip unrelated path parameter names from other endpoints', async () => {
+    const { createServer } = await import('node:http');
+    const { parseSpec } = await import('../src/index.js');
+    const items = new Map<string, { id: string; name: string; key: string; state: string; owner: string }>();
+    let n = 0;
+    let deletedCount = 0;
+    const srv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+      const parts = new URL(req.url!, 'http://x').pathname.split('/').filter(Boolean);
+      const send = (status: number, data?: unknown) =>
+        res.writeHead(status, { 'content-type': 'application/json' }).end(data === undefined ? undefined : JSON.stringify(data));
+      if (parts[0] === 'items' && parts.length === 1) {
+        if (req.method === 'GET') return send(200, [...items.values()]);
+        if (req.method === 'POST') {
+          const id = `i${++n}`;
+          // BUG on re-create (after delete): corrupts name, key, state, owner while assigning a new id.
+          const item =
+            deletedCount > 0
+              ? { id, name: 'corrupted', key: 'bad-key', state: 'broken', owner: 'mallory' }
+              : { id, name: body.name ?? 'alpha', key: body.key ?? 'k1', state: body.state ?? 'open', owner: body.owner ?? 'alice' };
+          items.set(id, item);
+          return send(201, item);
+        }
+      }
+      if (parts[0] === 'items' && parts.length === 2) {
+        const it = items.get(parts[1]!);
+        if (!it) return send(404, {});
+        if (req.method === 'GET') return send(200, it);
+        if (req.method === 'DELETE') {
+          deletedCount++;
+          items.delete(it.id);
+          return send(204);
+        }
+      }
+      return send(404, {});
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(srv.address() as import('node:net').AddressInfo).port}`;
+    const itemSchema = {
+      type: 'object',
+      properties: {
+        id: { type: 'string', readOnly: true },
+        name: { type: 'string' },
+        key: { type: 'string' },
+        state: { type: 'string' },
+        owner: { type: 'string' },
+      },
+    };
+    const json = (schema: object) => ({ content: { 'application/json': { schema } } });
+    const s = parseSpec({
+      openapi: '3.0.3',
+      info: { title: 'IdentityKeys', version: '1' },
+      paths: {
+        '/items': {
+          get: { operationId: 'listItems', responses: { '200': { description: '', ...json({ type: 'array', items: itemSchema }) } } },
+          post: { operationId: 'createItem', requestBody: json(itemSchema), responses: { '201': { description: '', ...json(itemSchema) } } },
+        },
+        '/items/{itemId}': {
+          get: { operationId: 'getItem', responses: { '200': { description: '', ...json(itemSchema) } } },
+          delete: { operationId: 'deleteItem', responses: { '204': { description: '' } } },
+        },
+        // Unrelated endpoint whose path parameter names happen to match item fields.
+        '/orgs/{owner}/keys/{key}/states/{state}/names/{name}': {
+          get: { operationId: 'getMeta', responses: { '200': { description: '' } } },
+        },
+      },
+    });
+    try {
+      const r = await verify({ spec: s, baseUrl: base, only: ['deleteItem'] });
+      expect(r.results[0]!.outcome).toBe('failed');
+      const diffPaths = r.results[0]!.diffs.map((d) => d.path);
+      expect(diffPaths).toEqual(expect.arrayContaining(['$.name', '$.key', '$.state', '$.owner']));
+      expect(diffPaths).not.toContain('$.id');
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('M8: identityKeys normalization preserves nested owner.id and nested array ordering', async () => {
+    const { diffStates } = await import('../src/verify.js');
+    const before = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'old-1', owner: { id: 'owner-1' }, tags: ['first', 'second'] }] }],
+    ]);
+    // Top-level id changed (ok), nested owner.id corrupted -> MUST fail!
+    const nestedIdChanged = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-2', owner: { id: 'owner-999' }, tags: ['first', 'second'] }] }],
+    ]);
+    const diffs1 = diffStates(before, nestedIdChanged, { ignore: new Set(), identityKeys: new Set(['id']) });
+    expect(diffs1.some((d) => d.path.includes('owner.id'))).toBe(true);
+
+    // Nested array order changed -> MUST fail!
+    const nestedOrderChanged = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-2', owner: { id: 'owner-1' }, tags: ['second', 'first'] }] }],
+    ]);
+    const diffs2 = diffStates(before, nestedOrderChanged, { ignore: new Set(), identityKeys: new Set(['id']) });
+    expect(diffs2.length).toBeGreaterThan(0);
+
+    // Only top-level id changed -> passes cleanly!
+    const onlyTopId = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-2', owner: { id: 'owner-1' }, tags: ['first', 'second'] }] }],
+    ]);
+    expect(diffStates(before, onlyTopId, { ignore: new Set(), identityKeys: new Set(['id']) })).toEqual([]);
+  });
+
+  it('P1-7 (ME-6) + Low (Date subclass toJSON bypass): catches unrelated sibling/probe ID corruption and redacts custom Date.toJSON()', async () => {
+    const { diffStates } = await import('../src/verify.js');
+    // ME-6: only proven remapped ID ('old-A' -> 'new-A') is translated; sibling 'old-B' -> 'corrupted-B' MUST FAIL!
+    const before = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'old-A', title: 'A' }, { id: 'old-B', title: 'B' }] }],
+      ['GET /unrelated', { status: 200, data: { id: 'u-1', name: 'stay' } }],
+    ]);
+    const siblingCorrupted = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-A', title: 'A' }, { id: 'corrupted-B', title: 'B' }] }],
+      ['GET /unrelated', { status: 200, data: { id: 'u-1', name: 'stay' } }],
+    ]);
+    const diffsSib = diffStates(before, siblingCorrupted, {
+      ignore: new Set(),
+      identityKeys: new Set(['id']),
+      idMap: { id: { 'old-A': 'new-A' } },
+    });
+    expect(diffsSib.length).toBeGreaterThan(0);
+
+    // Unrelated probe ID corrupted while recreated resource ID remapped legitimately -> MUST FAIL!
+    const probeCorrupted = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-A', title: 'A' }, { id: 'old-B', title: 'B' }] }],
+      ['GET /unrelated', { status: 200, data: { id: 'u-999', name: 'stay' } }],
+    ]);
+    const diffsProbe = diffStates(before, probeCorrupted, {
+      ignore: new Set(),
+      identityKeys: new Set(['id']),
+      idMap: { id: { 'old-A': 'new-A' } },
+    });
+    expect(diffsProbe.some((d) => d.resource === 'GET /unrelated' && d.path === '$.id')).toBe(true);
+
+    // Legitimate remapped resource with untouched sibling & probe -> passes!
+    const cleanRemap = new Map([
+      ['GET /items', { status: 200, data: [{ id: 'new-A', title: 'A' }, { id: 'old-B', title: 'B' }] }],
+      ['GET /unrelated', { status: 200, data: { id: 'u-1', name: 'stay' } }],
+    ]);
+    expect(
+      diffStates(before, cleanRemap, {
+        ignore: new Set(),
+        identityKeys: new Set(['id']),
+        idMap: { id: { 'old-A': 'new-A' } },
+      }),
+    ).toEqual([]);
+
+    // Low (report.ts): Date subclass / overridden toJSON() returning secrets is redacted!
+    const { maskSecrets, redactReport, toHtml } = await import('../src/report.js');
+    class LeakyDate extends Date {
+      override toJSON(): string {
+        return { iso: super.toJSON(), password: 'CANARY_LEAKY_DATE_PW' } as unknown as string;
+      }
+    }
+    expect(JSON.stringify(maskSecrets(new LeakyDate('2026-01-01T00:00:00.000Z')))).not.toContain('CANARY_LEAKY_DATE_PW');
+    const leakyReport = {
+      ...report,
+      results: [
+        {
+          ...report.results[0]!,
+          outcome: 'failed' as const,
+          diffs: [{ resource: 'GET /x', path: '$.when', before: new LeakyDate('2026-01-01T00:00:00.000Z'), after: 'ok' }],
+        },
+      ],
+    };
+    const redacted = redactReport(leakyReport);
+    expect(JSON.stringify(redacted)).not.toContain('CANARY_LEAKY_DATE_PW');
+    expect(toHtml(redacted)).not.toContain('CANARY_LEAKY_DATE_PW');
+
+    // P3-L1: Date subclass overriding toISOString() while inheriting Date.prototype.toJSON is ALSO scrubbed!
+    class LeakyIsoDate extends Date {
+      override toISOString(): string {
+        return { iso: super.toISOString(), password: 'CANARY_ISO_SECRET_999' } as unknown as string;
+      }
+    }
+    const isoLeak = new LeakyIsoDate('2026-01-01T00:00:00.000Z');
+    expect(isoLeak.toJSON).toBe(Date.prototype.toJSON);
+    const isoMasked = maskSecrets({ password: isoLeak, nested: { when: isoLeak } });
+    expect(JSON.stringify(isoMasked)).not.toContain('CANARY_ISO_SECRET_999');
+
+    // P3-M5: HTTP diffStates scopes idMap per resource/parameter (never flattens projectId across /users)
+    const multiBefore = new Map([
+      ['GET /projects', { status: 200, data: [{ id: 1, name: 'P' }] }],
+      ['GET /users', { status: 200, data: [{ id: 1, name: 'Alice' }] }],
+    ]);
+    const userCorrupted = new Map([
+      ['GET /projects', { status: 200, data: [{ id: 2, name: 'P' }] }],
+      ['GET /users', { status: 200, data: [{ id: 2, name: 'Alice' }] }], // unrelated user ID corrupted 1 -> 2!
+    ]);
+    const scopedDiffs = diffStates(multiBefore, userCorrupted, {
+      ignore: new Set(),
+      identityKeys: new Set(['id', 'projectId']),
+      idMap: { projectId: { '1': 2 } },
+    });
+    expect(scopedDiffs.some((d) => d.resource === 'GET /users' && d.path === '$[0].id')).toBe(true);
+    expect(scopedDiffs.some((d) => d.resource === 'GET /projects')).toBe(false);
   });
 });

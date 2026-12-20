@@ -47,6 +47,62 @@ describe('diffAnalyses', () => {
     const a = analyze(parseSpec(oldDoc));
     expect(diffAnalyses(a, a).summary).toEqual({ added: 0, addedGated: 0, removed: 0, regressed: 0, improved: 0, inverseChanged: 0 });
   });
+
+  it('does not treat classifying an unknown operation as irreversible as a regression', () => {
+    const unknownSpec = parseSpec({
+      openapi: '3.0.3',
+      info: { title: 'DiffTest', version: '1' },
+      paths: {
+        '/widgets/{id}/frob': { post: { operationId: 'frobWidget', responses: { '200': { description: 'ok' } } } },
+      },
+    });
+    const declaredIrrev = parseSpec({
+      openapi: '3.0.3',
+      info: { title: 'DiffTest', version: '2' },
+      paths: {
+        '/widgets/{id}/frob': {
+          post: {
+            operationId: 'frobWidget',
+            'x-undogen': { reversibility: 'irreversible', reason: 'external side effect' },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    });
+    const before = analyze(unknownSpec);
+    const after = analyze(declaredIrrev);
+    expect(before.plans[0]!.reversibility).toBe('unknown');
+    expect(after.plans[0]!.reversibility).toBe('irreversible');
+    expect(diffAnalyses(before, after).changed).toEqual([]);
+    expect(diffAnalyses(before, after).summary.regressed).toBe(0);
+
+    // Reversible and compensable downgrades to unknown or irreversible must stay regressed.
+    const mk = (id: string, reversibility: 'reversible' | 'compensable' | 'unknown' | 'irreversible') => ({
+      operationId: id,
+      method: 'post' as const,
+      path: `/${id}`,
+      reversibility,
+      strategy: 'none' as const,
+      confidence: 1,
+      reasons: [],
+      caveats: [],
+    });
+    const matrix = diffAnalyses(
+      {
+        spec: { title: 'M', version: '1' },
+        plans: [mk('revToUnk', 'reversible'), mk('revToIrr', 'reversible'), mk('compToUnk', 'compensable'), mk('compToIrr', 'compensable'), mk('unkToIrr', 'unknown')],
+        summary: { reversible: 2, compensable: 2, irreversible: 0, unknown: 1, total: 5, readOnly: 0 },
+        warnings: [],
+      },
+      {
+        spec: { title: 'M', version: '2' },
+        plans: [mk('revToUnk', 'unknown'), mk('revToIrr', 'irreversible'), mk('compToUnk', 'unknown'), mk('compToIrr', 'irreversible'), mk('unkToIrr', 'irreversible')],
+        summary: { reversible: 0, compensable: 0, irreversible: 3, unknown: 2, total: 5, readOnly: 0 },
+        warnings: [],
+      },
+    );
+    expect(matrix.changed.filter((c) => c.kind === 'regressed').map((c) => c.operationId)).toEqual(['revToUnk', 'revToIrr', 'compToUnk', 'compToIrr']);
+  });
 });
 
 describe('cli: diff', () => {

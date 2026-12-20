@@ -1,5 +1,6 @@
 """Journaled, undoable API calls for Python agents, driven by plans compiled by ``undogen compile``."""
 
+from .async_client import AsyncUndoableClient
 from .client import (
     Bundle,
     ConflictError,
@@ -16,10 +17,12 @@ from .client import (
     UndoError,
     UndogenError,
     live_entries,
+    parse_duration_seconds,
 )
 from .tools import ToolDefinition, describe_entry, tool_definitions
 
 __all__ = [
+    "AsyncUndoableClient",
     "Bundle",
     "ConflictError",
     "DependencyError",
@@ -38,5 +41,6 @@ __all__ = [
     "describe_entry",
     "tool_definitions",
     "live_entries",
+    "parse_duration_seconds",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

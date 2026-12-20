@@ -93,8 +93,17 @@ def test_irreversible_gate_and_replays(bundle_path, server_url, tmp_path):
     restarted = UndoableClient(bundle_path, server_url, allow_irreversible=True, store=FileJournalStore(path))
     with pytest.raises(ReplayBlockedError):
         restarted.call("sendReminder", params={"todoId": tid})
-    # A human approval upstream (e.g. the agent framework) is explicit consent.
-    assert restarted.call("sendReminder", params={"todoId": tid}, approved=True)["status"] == 202
+    # approved=True satisfies the irreversible gate only: it still blocks replays when allow_replays=False.
+    with pytest.raises(ReplayBlockedError):
+        restarted.call("sendReminder", params={"todoId": tid}, approved=True)
+
+    fresh = UndoableClient(bundle_path, server_url, allow_irreversible=False, store=FileJournalStore(str(tmp_path / "approved-first.jsonl")))
+    assert fresh.call("sendReminder", params={"todoId": tid}, approved=True)["status"] == 202
+    with pytest.raises(ReplayBlockedError):
+        fresh.call("sendReminder", params={"todoId": tid}, approved=True)
+
+    replaying = UndoableClient(bundle_path, server_url, allow_irreversible=False, allow_replays=True, store=FileJournalStore(path))
+    assert replaying.call("sendReminder", params={"todoId": tid}, approved=True)["status"] == 202
 
 
 def test_journal_is_compatible_with_the_typescript_cli(bundle_path, server_url, tmp_path):
@@ -243,7 +252,8 @@ def test_journal_compaction(bundle_path, server_url, tmp_path):
     client = UndoableClient(bundle_path, server_url, store=FileJournalStore(path))
     client.call("createTodo", body={"title": "x"})
     client.undo_all()
-    assert FileJournalStore(path).compact() == {"before": 2, "after": 1}
+    # 1 create + 1 persistent undo-claim + 1 pre-send sending + 1 settled undone = 4 versions before compaction.
+    assert FileJournalStore(path).compact() == {"before": 4, "after": 1}
     assert [e["status"] for e in FileJournalStore(path).load()] == ["undone"]
 
 
@@ -306,7 +316,7 @@ def test_python_cli_lists_and_undoes(bundle_path, server_url, tmp_path, capsys):
     assert f"#1 createTodo  DELETE /todos/{tid}" in capsys.readouterr().out
     assert get(f"{server_url}/todos/{tid}")[0] == 404
     assert main(["journal", "--journal", path, "--compact"]) == 0
-    assert "4 lines -> 2 entries" in capsys.readouterr().out
+    assert "8 lines -> 2 entries" in capsys.readouterr().out
 
 
 def test_compact_tools(bundle_path, server_url):
@@ -521,7 +531,12 @@ def test_every_spelling_of_an_id_is_matched(bundle_path):
 
 def test_neighbouring_big_ids_stay_apart_and_typescript_keys_still_resolve(bundle_path):
     c = UndoableClient(bundle_path, "http://127.0.0.1:1")
-    c._record_id({}, "boardId", 1152921504606846977, "NEW")
+    provisional: dict = {}
+    c._record_id(provisional, "boardId", 1152921504606846977, "NEW")
+    # Provisional mapping is isolated to the working entry until committed!
+    assert c.remap_id("boardId", 1152921504606846977) == 1152921504606846977
+    assert c.remap_id("boardId", 1152921504606846977, provisional["idMap"]) == "NEW"
+    c._insert({"seq": 1, "idMap": provisional["idMap"]})
     assert c.remap_id("boardId", 1152921504606846976) == 1152921504606846976  # a neighbour is not remapped
     assert c.remap_id("boardId", 1152921504606846977) == "NEW"
 
@@ -532,3 +547,113 @@ def test_cascade_undoes_a_create_this_session_edited(bundle_path, server_url):
     c.call("updateTodo", params={"todoId": tid}, body={"title": "mine"})
     c.undo(1, cascade=True)
     assert get(f"{server_url}/todos/{tid}")[0] == 404
+
+
+def test_python_runtime_bug_fixes(bundle_path, tmp_path, monkeypatch):
+    import http.server
+    import http.client
+    import socket
+    import ssl
+    import threading
+    import time
+    from undogen import RequestCutOffError
+    from undogen.client import _resolve_body, _URL_OPENER
+
+    # 1. dependents_of() must not match unrelated entries when created.value == "null".
+    c = UndoableClient(bundle_path, "http://127.0.0.1:1")
+    base = {"status": "active", "plan": {"strategy": "delete-created"}, "inverse": {"method": "delete"}}
+    parent = {**base, "seq": 1, "created": {"param": "itemId", "value": "null"}, "request": {"params": {}}}
+    unrelated = {**base, "seq": 2, "request": {"params": {"other": "abc"}}}
+    c.journal.extend([parent, unrelated])
+    assert c.dependents_of(parent) == []
+
+    # 2. _resolve_body() resolves fields with from == "location".
+    body = {"from": "fields", "fields": {"id": {"from": "location"}, "name": {"from": "request", "key": "name"}}}
+    sources = {"responseHeaders": {"location": "/items/item%2042"}, "request": {"name": "widget"}}
+    assert _resolve_body(body, sources) == {"id": "item 42", "name": "widget"}
+
+    # 3. Retry-After: 0 must not fall back to retry_delay.
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    calls = {"n": 0}
+
+    class RetryHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), RetryHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        rc = UndoableClient(bundle_path, f"http://127.0.0.1:{srv.server_port}", retry_delay=12.0)
+        assert rc.call("listTodos")["status"] == 200
+        assert sleeps == [0.0]
+    finally:
+        srv.shutdown()
+
+    # 4. Cross-origin redirects strip Authorization, Cookie, and Proxy-Authorization.
+    seen_headers = {}
+
+    class TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_headers["target"] = {k.lower(): v for k, v in self.headers.items()}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    target = http.server.HTTPServer(("127.0.0.1", 0), TargetHandler)
+    tt = threading.Thread(target=target.serve_forever, daemon=True)
+    tt.start()
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/landed")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    origin = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    ot = threading.Thread(target=origin.serve_forever, daemon=True)
+    ot.start()
+    try:
+        red = UndoableClient(
+            bundle_path,
+            f"http://127.0.0.1:{origin.server_port}",
+            headers={"Authorization": "Bearer secret", "Cookie": "sid=xyz", "Proxy-Authorization": "Basic abc"},
+        )
+        assert red.request("get", "/start")["status"] == 200
+        assert "authorization" not in seen_headers["target"]
+        assert "cookie" not in seen_headers["target"]
+        assert "proxy-authorization" not in seen_headers["target"]
+    finally:
+        origin.shutdown()
+        target.shutdown()
+
+    # 5. Mid-flight HTTPException, SSLError, and socket.timeout yield RequestCutOffError (outcome: unknown).
+    for exc in (http.client.IncompleteRead(b"part"), ssl.SSLError("tls reset"), socket.timeout("timed out")):
+        def boom(*args, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(_URL_OPENER, "open", boom)
+        store = FileJournalStore(str(tmp_path / f"cutoff-{type(exc).__name__}.jsonl"))
+        cc = UndoableClient(bundle_path, "http://127.0.0.1:1", allow_irreversible=True, store=store)
+        with pytest.raises(RequestCutOffError) as info:
+            cc.call("sendReminder", params={"todoId": "t1"})
+        assert info.value.entry["outcome"] == "unknown"

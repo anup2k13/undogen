@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { analyze, formatAnalysis, formatResultLine, formatSummary, loadSpec, redactReport, toJUnit, toMarkdown, toSarif, type VerifyReport } from '../src/index.js';
+import { maskSecrets } from '../src/report.js';
 
 const base: VerifyReport = {
   tool: { name: 'undogen', version: '0.0.0' },
@@ -51,6 +52,56 @@ describe('redactReport', () => {
     const nested = { ...base, results: [{ ...base.results[1]!, diffs: [{ resource: 'GET /x', path: '$[0]', before: { name: 'a', password: 'hunter2', auth: { Authorization: 'Bearer t' } }, after: undefined }] }] };
     expect(redactReport(nested).results[0]!.diffs[0]!.before).toEqual({ name: 'a', password: '‹redacted string(7)›', auth: { Authorization: '‹redacted string(8)›' } });
   });
+
+  it('masks leaf diffs under secret path ancestors like $.tokens[0] and $.credentials.user', () => {
+    const secretAncestors: VerifyReport = {
+      ...base,
+      results: [
+        {
+          ...base.results[1]!,
+          detail: 'HTTP 400 {"tokens":["tok_raw"],"credentials":{"user":"alice","pass":"s3cr3t"}}',
+          diffs: [
+            { resource: 'GET /x', path: '$.tokens[0]', before: 'tok_old', after: 'tok_new' },
+            { resource: 'GET /x', path: '$.credentials.user', before: 'alice', after: 'bob' },
+            { resource: 'GET /x', path: '$.items[0].api_keys[2]', before: 'k_old', after: 'k_new' },
+            { resource: 'GET /x', path: '$.profile', before: { credentials: { user: 'alice', pass: 'pw' }, tokens: ['t1'] }, after: undefined },
+          ],
+        },
+      ],
+    };
+    const r = redactReport(secretAncestors).results[0]!;
+    expect(r.diffs[0]).toMatchObject({ before: '‹redacted string(7)›', after: '‹redacted string(7)›' });
+    expect(r.diffs[1]).toMatchObject({ before: '‹redacted string(5)›', after: '‹redacted string(3)›' });
+    expect(r.diffs[2]).toMatchObject({ before: '‹redacted string(5)›', after: '‹redacted string(5)›' });
+    expect(r.diffs[3]!.before).toEqual({
+      credentials: { user: '‹redacted string(5)›', pass: '‹redacted string(2)›' },
+      tokens: ['‹redacted string(2)›'],
+    });
+    expect(r.detail).not.toContain('tok_raw');
+    expect(r.detail).not.toContain('alice');
+    expect(r.detail).not.toContain('s3cr3t');
+  });
+
+  it('handles circular references safely and preserves toJSON() objects when unhidden', () => {
+    const createdAt = new Date('2026-01-01T00:00:00.000Z');
+    const session = new Date('2026-01-02T00:00:00.000Z');
+    const secretNode: Record<string, unknown> = { pass: 'hunter2' };
+    secretNode.self = secretNode;
+    const shared = { ok: true };
+    const root: Record<string, unknown> = { createdAt, session, token: 'tok_abc', credentials: secretNode, a: shared, b: shared };
+    root.self = root;
+
+    const scrubbed = maskSecrets(root) as Record<string, unknown>;
+    expect(scrubbed.createdAt).toBe(createdAt);
+    expect(scrubbed.session).toBe('‹redacted›');
+    expect(scrubbed.token).toBe('‹redacted string(7)›');
+    expect(scrubbed.credentials).toEqual({ pass: '‹redacted string(7)›', self: '‹redacted›' });
+    expect(scrubbed.a).toEqual({ ok: true });
+    expect(scrubbed.b).toEqual({ ok: true });
+    expect(scrubbed.self).toBe('‹circular›');
+    expect(JSON.stringify(scrubbed)).not.toContain('hunter2');
+    expect(JSON.stringify(scrubbed)).not.toContain('tok_abc');
+  });
 });
 
 describe('toJUnit', () => {
@@ -95,5 +146,16 @@ describe('terminal and markdown output', () => {
     expect(out).toContain('createTodo');
     expect(out).toContain('↺ undo     DELETE /todos/{todoId}  todoId ← response.id');
     expect(out).toContain('6 reversible');
+  });
+
+  it('L3: redactReport recursively redacts secrets returned by custom toJSON() methods', async () => {
+    const { redactReport } = await import('../src/report.js');
+    const sneaky = { toJSON: () => ({ ok: true, api_key: 'sk_tojson_secret' }) };
+    const rep = redactReport({
+      ...base,
+      results: [{ ...base.results[1]!, diffs: [{ resource: 'GET /x', path: '$.obj', before: sneaky, after: { ok: true } }] }],
+    });
+    expect(JSON.stringify(rep)).not.toContain('sk_tojson_secret');
+    expect(JSON.stringify(rep)).toContain('redacted string');
   });
 });

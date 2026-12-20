@@ -70,6 +70,7 @@ describe('planTools', () => {
       { name: 'createPage', inputSchema: o(['title']) },
       { name: 'deletePage', inputSchema: o(['pageId']) },
       { name: 'run_job', inputSchema: o(['job']) },
+      { name: 'cancel_job', inputSchema: o(['job_id']) },
     ];
     const p = planTools(tools, { run_job: { inverse: 'cancel_job', arguments: { job_id: 'result.id', reason: 'undo' } } });
     expect(p[0]).toMatchObject({ strategy: 'delete-created', inverse: { tool: 'deletePage', arguments: { pageId: { from: 'result', keys: ['pageId', 'id'] } } } });
@@ -256,7 +257,7 @@ describe('undogen wrap', () => {
     const w = await setup({ irreversible: 'allow', journal });
     const hold = holdSends(w.state);
     // The agent's request times out; the cancellation reaches the wrapped server, which may or may not have sent it.
-    await expect(w.agent.callTool({ name: 'send_email', arguments: a }, undefined, { timeout: 50 })).rejects.toThrow(/timed out/i);
+    await expect(w.agent.callTool({ name: 'send_email', arguments: a }, undefined, { timeout: 150 })).rejects.toThrow(/timed out/i);
     await expect.poll(() => w.session.journal.length).toBe(1);
     expect(w.session.journal[0]).toMatchObject({ seq: 1, tool: 'send_email', outcome: 'unknown', status: 'active', fingerprint: expect.any(String) });
     expect(w.session.journal[0]!.inverseError).toMatch(/did not finish .*whether it happened is unknown/);
@@ -890,6 +891,1369 @@ describe('undogen wrap --verify: review fixes', () => {
 
     const { call: real } = await upstream();
     const broken = await verifyTools({ call: real, plans: planTools(issueTools as McpTool[]), fixtures: { probe: { tool: 'list_issue', arguments: {} }, steps: [{ tool: 'star_repository', arguments: { repo: 'r' } }] } });
-    expect(broken.results[0]).toMatchObject({ outcome: 'error', detail: expect.stringMatching(/probe list_issue failed/) });
+    expect(broken.results[0]).toMatchObject({ outcome: 'error', detail: expect.stringMatching(/probe list_issue is not in the server's validated tool plans/) });
+  });
+});
+
+describe('hardening fixes (wrap)', () => {
+  const o = (props: string[], required = props) => ({ type: 'object' as const, properties: Object.fromEntries(props.map((p) => [p, {}])), required });
+  const byTool = (tools: McpTool[], overrides?: Parameters<typeof planTools>[1]) => Object.fromEntries(planTools(tools, overrides).map((p) => [p.tool, p]));
+
+  it('never classifies mutating or unknown leading verbs as read-only unless non-contradictory readOnlyHint or explicit override is set', () => {
+    const mutating = [
+      'write_query', 'sql_query', 'run_query', 'apply_diff', 'clear_list', 'reset_view', 'save_view',
+      'overwrite_file', 'truncate_table', 'import_list', 'execute_query', 'list_clear', 'view_delete',
+      'query_write', 'diff_apply', 'get_and_update_issue', 'read_and_write_file',
+      'get_user_delete_account', 'read_file_reset_permissions', 'get_record_update',
+    ];
+    const plans = byTool(mutating.map((name) => ({ name, inputSchema: o(['id']) })));
+    for (const name of mutating) {
+      expect(plans[name]!.strategy, name).not.toBe('no-side-effects');
+    }
+    expect(plans.execute_query!.reversibility).toBe('irreversible');
+    // Non-contradictory opaque name with readOnlyHint: true is trusted; contradictory write_query + readOnlyHint is gated unless overridden.
+    expect(byTool([{ name: 'sql_query', inputSchema: o(['sql']), annotations: { readOnlyHint: true } }]).sql_query).toMatchObject({ strategy: 'no-side-effects' });
+    expect(byTool([{ name: 'write_query', inputSchema: o(['sql']), annotations: { readOnlyHint: true } }]).write_query).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(
+      byTool(
+        [{ name: 'write_query', inputSchema: o(['sql']), annotations: { readOnlyHint: true } }],
+        { write_query: { reversibility: 'no-side-effects', reason: 'explicitly trusted read query' } },
+      ).write_query,
+    ).toMatchObject({ strategy: 'no-side-effects' });
+  });
+
+  it('keeps leading-read nouns and update_email from being misclassified as irreversible', () => {
+    const reads = ['list_emails', 'get_charge', 'list_transfers', 'get_block', 'list_open_issues'];
+    const plans = byTool([
+      ...reads.map((name) => ({ name, inputSchema: o([]) })),
+      { name: 'update_email', inputSchema: o(['id', 'subject']) },
+      { name: 'get_email', inputSchema: o(['id']) },
+      { name: 'create_and_send_email', inputSchema: o(['to', 'body']) },
+    ]);
+    for (const name of reads) {
+      expect(plans[name], name).toMatchObject({ reversibility: 'reversible', strategy: 'no-side-effects' });
+    }
+    expect(plans.update_email).toMatchObject({ reversibility: 'reversible', strategy: 'restore-snapshot', snapshot: { tool: 'get_email' } });
+    expect(byTool([{ name: 'update_email', inputSchema: o(['id', 'subject']) }]).update_email).toMatchObject({ reversibility: 'unknown' });
+    expect(plans.create_and_send_email).toMatchObject({ reversibility: 'irreversible' });
+  });
+
+  it('resolves the show/hide collision by pairing show only when a matching hide exists', () => {
+    const plans = byTool([
+      { name: 'show_user', inputSchema: o(['id']) },
+      { name: 'show_comment', inputSchema: o(['id']) },
+      { name: 'hide_comment', inputSchema: o(['id']) },
+    ]);
+    expect(plans.show_user).toMatchObject({ strategy: 'no-side-effects' });
+    expect(plans.show_comment).toMatchObject({ reversibility: 'reversible', strategy: 'paired-action', inverse: { tool: 'hide_comment' } });
+    expect(plans.hide_comment).toMatchObject({ reversibility: 'reversible', strategy: 'paired-action', inverse: { tool: 'show_comment' } });
+  });
+
+  it('supports snapshot, check, and compensable in ToolOverrides so before.<path> works end-to-end', async () => {
+    const { ToolSession, ToolConflictError } = await import('../src/wrap/session.js');
+    const items = new Map<string, { id: string; title: string }>([['a', { id: 'a', title: 'before-title' }]]);
+    const plans = planTools(
+      [
+        { name: 'fetch_doc', inputSchema: o(['id']) },
+        { name: 'custom_op', inputSchema: o(['id', 'title']) },
+        { name: 'revert_doc', inputSchema: o(['id', 'title']) },
+      ],
+      {
+        custom_op: {
+          inverse: 'revert_doc',
+          snapshot: { tool: 'fetch_doc', arguments: { id: 'args.id' } },
+          check: { tool: 'fetch_doc', arguments: { id: 'args.id' } },
+          compensable: true,
+          arguments: { id: 'args.id', title: 'before.title' },
+        },
+      },
+    );
+    expect(plans.find((p) => p.tool === 'custom_op')).toMatchObject({
+      reversibility: 'compensable',
+      strategy: 'declared',
+      snapshot: { tool: 'fetch_doc', arguments: { id: { from: 'args', key: 'id' } } },
+      check: { tool: 'fetch_doc', arguments: { id: { from: 'args', key: 'id' } } },
+      inverse: { tool: 'revert_doc', arguments: { id: { from: 'args', key: 'id' }, title: { from: 'before', key: 'title' } } },
+    });
+    const session = await ToolSession.open({
+      plans,
+      call: async (name, args) => {
+        const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+        if (name === 'fetch_doc') return ok(items.get(args.id as string));
+        if (name === 'custom_op' || name === 'revert_doc') {
+          items.set(args.id as string, { id: args.id as string, title: args.title as string });
+          return ok(items.get(args.id as string));
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    const { entry } = await session.call('custom_op', { id: 'a', title: 'after-title' });
+    expect(entry!.before).toEqual({ id: 'a', title: 'before-title' });
+    expect(entry!.inverse).toEqual({ tool: 'revert_doc', arguments: { id: 'a', title: 'before-title' } });
+    // check detects concurrent modifications before running the override inverse.
+    items.set('a', { id: 'a', title: 'external-edit' });
+    await expect(session.undo(entry!)).rejects.toBeInstanceOf(ToolConflictError);
+    await session.undo(entry!, { force: true });
+    expect(items.get('a')!.title).toBe('before-title');
+  });
+
+  it('deep-masks secret-looking keys (objects and arrays) in undogen_journal and elicitation prompts', async () => {
+    const prompts: string[] = [];
+    const { call, data } = await setup({ elicit: true, prompts });
+    await call('send_email', {
+      to: 'a@example.com',
+      body: 'hi',
+      credentials: { user: 'alice', pass: 'hunter2', nested: { code: '9999' } },
+      tokens: ['tok_1', 'tok_2'],
+    });
+    expect(prompts[0]).not.toContain('alice');
+    expect(prompts[0]).not.toContain('hunter2');
+    expect(prompts[0]).not.toContain('9999');
+    expect(prompts[0]).not.toContain('tok_1');
+    expect(prompts[0]).not.toContain('tok_2');
+    const entry = data(await call('undogen_journal')).entries[0];
+    expect(entry.arguments).toEqual({
+      to: 'a@example.com',
+      body: 'hi',
+      credentials: { user: '‹hidden›', pass: '‹hidden›', nested: { code: '‹hidden›' } },
+      tokens: ['‹hidden›', '‹hidden›'],
+    });
+
+    // Also verify inverse arguments in undogen_journal are deep-masked.
+    const { server: up } = createIssuesServer();
+    const [u1, u2] = InMemoryTransport.createLinkedPair();
+    await up.connect(u1);
+    const upstream = new Client({ name: 'u', version: '1' });
+    await upstream.connect(u2);
+    const { server: wrap } = await createWrapServer({
+      upstream,
+      overrides: {
+        star_repository: {
+          inverse: 'unstar_repository',
+          arguments: { repo: 'args.repo', credentials: { user: 'bob', pass: 's3cr3t' }, tokens: ['inv_tok'] },
+        },
+      },
+    });
+    const agent = new Client({ name: 'a', version: '1' });
+    const [a1, a2] = InMemoryTransport.createLinkedPair();
+    await wrap.connect(a1);
+    await agent.connect(a2);
+    await agent.callTool({ name: 'star_repository', arguments: { repo: 'r', api_key: 'sk_123' } });
+    const j = JSON.parse((((await agent.callTool({ name: 'undogen_journal', arguments: {} })) as CallToolResult).content[0] as { text: string }).text);
+    expect(j.entries[0].arguments).toEqual({ repo: 'r', api_key: '‹hidden›' });
+    expect(j.entries[0].undo).not.toContain('bob');
+    expect(j.entries[0].undo).not.toContain('s3cr3t');
+    expect(j.entries[0].undo).not.toContain('inv_tok');
+    expect(j.entries[0].undo).toContain('‹hidden›');
+  });
+
+  it('rejects --verify with --analyze and masks secret arguments in --undo output', async () => {
+    const { runWrap, WrapUsageError } = await import('../src/wrap/cli.js');
+    const { startIssuesHttpServer } = await import('./fixtures/issues-mcp-server.js');
+    const http = await startIssuesHttpServer();
+    try {
+      await expect(runWrap({ verify: 'fixtures.json', analyze: true, url: http.url }, [])).rejects.toBeInstanceOf(WrapUsageError);
+      const journal = join(dir, 'cli-undo-mask.jsonl');
+      await new FileJournalStore<ToolEntry>(journal).save({
+        kind: 'tool',
+        seq: 1,
+        session: 's1',
+        at: new Date().toISOString(),
+        tool: 'star_repository',
+        arguments: { repo: 'r', token: 'top-secret' },
+        reversibility: 'reversible',
+        strategy: 'paired-action',
+        inverse: {
+          tool: 'unstar_repository',
+          arguments: { repo: 'r', credentials: { user: 'alice', pass: 'pw123' }, tokens: ['t1'] },
+        },
+        status: 'active',
+      });
+      const lines: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => lines.push(args.join(' '));
+      try {
+        const code = await runWrap({ undo: true, seq: '1', journal, url: http.url }, []);
+        expect(code).toBe(0);
+      } finally {
+        console.log = origLog;
+      }
+      const printed = lines.join('\n');
+      expect(printed).not.toContain('alice');
+      expect(printed).not.toContain('pw123');
+      expect(printed).not.toContain('t1');
+      expect(printed).toContain('‹hidden›');
+    } finally {
+      await http.close();
+    }
+  });
+
+  it('does not execute or mark unknown when cancelled while awaiting elicitation', async () => {
+    const journal = join(dir, 'wrap-cancel-elicit.jsonl');
+    const { server: upstreamServer, state } = createIssuesServer();
+    const [up1, up2] = InMemoryTransport.createLinkedPair();
+    await upstreamServer.connect(up1);
+    const upstream = new Client({ name: 'undogen', version: '1' });
+    await upstream.connect(up2);
+    const { server, session } = await createWrapServer({ upstream, store: new FileJournalStore<ToolEntry>(journal) });
+    let elicitStarted!: () => void;
+    let resolveElicit!: (v: { action: 'accept'; content: { approve: boolean } }) => void;
+    const started = new Promise<void>((r) => (elicitStarted = r));
+    const agent = new Client({ name: 'agent', version: '1' }, { capabilities: { elicitation: { form: {} } } });
+    agent.setRequestHandler(ElicitRequestSchema, async () => {
+      elicitStarted();
+      return new Promise((r) => (resolveElicit = r));
+    });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await agent.connect(b);
+
+    const ac = new AbortController();
+    const callPromise = agent.callTool({ name: 'send_email', arguments: { to: 'a@example.com', body: 'hi' } }, undefined, { signal: ac.signal });
+    await started;
+    ac.abort(new Error('client cancelled'));
+    // Resolve approval late as accepted; it must still not execute upstream.
+    resolveElicit({ action: 'accept', content: { approve: true } });
+    await expect(callPromise).rejects.toThrow();
+    await expect.poll(() => new FileJournalStore<ToolEntry>(journal).load()).toEqual([]);
+    expect(state.emails).toEqual([]);
+    expect(session.journal).toEqual([]);
+
+    // Also verify a direct ToolSession abort while approve is pending voids (not unknown).
+    const { ToolSession } = await import('../src/wrap/session.js');
+    let upstreamCalls = 0;
+    const s2 = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      store: new FileJournalStore<ToolEntry>(join(dir, 'session-cancel.jsonl')),
+      call: async () => (upstreamCalls++, { content: [{ type: 'text', text: '{"sent":true}' }] }),
+      approve: async () => new Promise<boolean>(() => undefined),
+    });
+    const ac2 = new AbortController();
+    const p2 = s2.call('send_email', { to: 'b@example.com', body: 'hi' }, { signal: ac2.signal });
+    await Promise.resolve();
+    ac2.abort(new Error('cancelled while waiting'));
+    await expect(p2).rejects.toThrow('cancelled while waiting');
+    expect(upstreamCalls).toBe(0);
+    expect(s2.journal).toEqual([]);
+    expect(await new FileJournalStore<ToolEntry>(join(dir, 'session-cancel.jsonl')).load()).toEqual([]);
+  });
+
+  it('merges external updates to the same session and re-resolves entries in undo() and undoAll()', async () => {
+    const journal = join(dir, 'wrap-ext-undo.jsonl');
+    const one = await setup({ journal });
+    await one.call('star_repository', { repo: 'r1' });
+    await one.call('star_repository', { repo: 'r2' });
+    const staleEntry1 = one.session.journal[0]!;
+    expect(staleEntry1.status).toBe('active');
+
+    // Simulate an external `undogen wrap --undo --seq 1` updating entry #1 (same session id).
+    const external = await setup({ journal });
+    await external.session.undo(1);
+    expect(external.session.journal[0]!.status).toBe('undone');
+
+    // Calling undo() with the stale caller reference must re-resolve by seq and refuse double-undo.
+    await expect(one.session.undo(staleEntry1)).rejects.toThrow(/already undone/);
+    expect(one.session.journal[0]!.status).toBe('undone');
+
+    // External undo of #2, then undoAll() on `one` must refresh and do nothing (no double-undo).
+    await external.session.undo(2);
+    const { undone, failed } = await one.session.undoAll();
+    expect(undone).toEqual([]);
+    expect(failed).toEqual([]);
+    expect(one.data(await one.call('undogen_journal')).entries.map((e: { status: string }) => e.status)).toEqual(['undone', 'undone']);
+  });
+
+  it('checks post-undo state strictly for compensable tools (recreate and close-created)', async () => {
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const makeApi = (opts: { dropBody?: boolean; cascadeDelete?: boolean; dropExistingOnClose?: boolean; corruptTitleOnClose?: boolean; ignoreCloseState?: boolean }) => {
+      const issues = new Map<number, Record<string, unknown>>([
+        [1, { number: 1, title: 'base', body: 'keep-me', state: 'open', labels: ['bug'] }],
+        [2, { number: 2, title: 'other', body: 'other-body', state: 'open', labels: [] }],
+      ]);
+      const comments = new Map<number, Record<string, unknown>>([[10, { id: 10, issue_number: 1, body: 'c1' }]]);
+      let next = 3;
+      const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+      const call = async (name: string, a: Record<string, unknown>) => {
+        if (name === 'list_issues') return ok([...issues.values()]);
+        if (name === 'list_comments') return ok([...comments.values()]);
+        if (name === 'get_issue') return issues.has(a.issue_number as number) ? ok(issues.get(a.issue_number as number)) : { isError: true, content: [] };
+        if (name === 'delete_issue') {
+          issues.delete(a.issue_number as number);
+          if (opts.cascadeDelete) comments.delete(10);
+          return ok({});
+        }
+        if (name === 'create_issue') {
+          const item = { number: next++, title: a.title, body: opts.dropBody ? '' : (a.body ?? ''), state: 'open', labels: a.labels ?? [] };
+          issues.set(item.number, item);
+          return ok(item);
+        }
+        if (name === 'update_issue') {
+          const item = issues.get(a.issue_number as number);
+          if (!item) return { isError: true, content: [] };
+          if (a.state !== undefined) {
+            if (!opts.ignoreCloseState) item.state = a.state;
+            if (opts.dropExistingOnClose) issues.delete(1);
+            if (opts.corruptTitleOnClose) item.title = 'corrupted';
+          }
+          return ok(item);
+        }
+        return { isError: true, content: [] };
+      };
+      return call;
+    };
+    const recreatePlans = planTools([
+      { name: 'list_issues', inputSchema: o(['repo']) },
+      { name: 'list_comments', inputSchema: o(['repo']) },
+      { name: 'get_issue', inputSchema: o(['repo', 'issue_number']) },
+      { name: 'create_issue', inputSchema: o(['repo', 'title', 'body', 'labels'], ['repo', 'title']) },
+      { name: 'delete_issue', inputSchema: o(['repo', 'issue_number']) },
+    ]);
+    const probes = [{ tool: 'list_issues', arguments: { repo: 'r' } }, { tool: 'list_comments', arguments: { repo: 'r' } }];
+    const delStep = { tool: 'delete_issue', arguments: { repo: 'r', issue_number: 1 } };
+
+    // Valid recreate (only id changed: 1 -> 3) -> compensated.
+    const good = await verifyTools({ call: makeApi({}), plans: recreatePlans, fixtures: { probe: probes, steps: [delStep] } });
+    expect(good.results[0]).toMatchObject({ outcome: 'compensated', strategy: 'recreate-from-snapshot' });
+    // Dropped body field -> failed.
+    const dropped = await verifyTools({ call: makeApi({ dropBody: true }), plans: recreatePlans, fixtures: { probe: probes, steps: [delStep] } });
+    expect(dropped.results[0]).toMatchObject({ outcome: 'failed', strategy: 'recreate-from-snapshot' });
+    expect(dropped.results[0]!.diffs.some((d) => d.path.endsWith('.body'))).toBe(true);
+    // Cascading delete of comment -> failed.
+    const cascaded = await verifyTools({ call: makeApi({ cascadeDelete: true }), plans: recreatePlans, fixtures: { probe: probes, steps: [delStep] } });
+    expect(cascaded.results[0]).toMatchObject({ outcome: 'failed', strategy: 'recreate-from-snapshot' });
+    expect(cascaded.results[0]!.diffs.some((d) => d.resource.includes('list_comments'))).toBe(true);
+
+    // Close-created checks: dropping an existing issue or corrupting a non-status field on the created issue fails.
+    const closePlans = planTools(issueTools as McpTool[]);
+    const createStep = { tool: 'create_issue', arguments: { repo: 'r', title: 'new', body: 'b' } };
+    const dropExisting = await verifyTools({ call: makeApi({ dropExistingOnClose: true }), plans: closePlans, fixtures: { probe: probes[0], steps: [createStep] } });
+    expect(dropExisting.results[0]).toMatchObject({ outcome: 'failed', strategy: 'close-created' });
+    const corruptTitle = await verifyTools({ call: makeApi({ corruptTitleOnClose: true }), plans: closePlans, fixtures: { probe: probes[0], steps: [createStep] } });
+    expect(corruptTitle.results[0]).toMatchObject({ outcome: 'failed', strategy: 'close-created' });
+  });
+
+  it('keeps singular noun-ending read tools read-only, honors override.reversibility=irreversible, and gates unmappable show_*', () => {
+    const singularReads = [
+      'list_email', 'validate_email', 'search_charge', 'list_transfer', 'list_refund',
+      'list_post', 'view_post', 'list_run', 'validate_patch', 'download_archive',
+    ];
+    const plans = byTool(singularReads.map((name) => ({ name, inputSchema: o(['id']) })));
+    for (const name of singularReads) {
+      expect(plans[name], name).toMatchObject({ reversibility: 'reversible', strategy: 'no-side-effects' });
+    }
+    const overridden = byTool([{ name: 'danger_op', inputSchema: o(['id']) }], {
+      danger_op: { reversibility: 'irreversible', inverse: 'undo_danger_op', reason: 'cannot undo' },
+    });
+    expect(overridden.danger_op).toMatchObject({ reversibility: 'irreversible', strategy: 'none' });
+    const unmappableShow = byTool([
+      { name: 'show_comment', inputSchema: o(['id']) },
+      { name: 'hide_comment', inputSchema: o(['id', 'reason']) },
+    ]);
+    expect(unmappableShow.show_comment).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+  });
+
+  it('fails compensable verify when parent IDs drift or inverse literal fields are dropped/wrong', async () => {
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+
+    // Parent ID (issue_id) on delete_comment must NOT be stripped by idKeysFor.
+    const comments = new Map<number, Record<string, unknown>>([[10, { id: 10, issue_id: 1, body: 'hi' }]]);
+    let nextId = 11;
+    const commentPlans = planTools([
+      { name: 'list_comments', inputSchema: o(['repo']) },
+      { name: 'get_comment', inputSchema: o(['repo', 'issue_id', 'comment_id']) },
+      { name: 'create_comment', inputSchema: o(['repo', 'issue_id', 'body']) },
+      { name: 'delete_comment', inputSchema: o(['repo', 'issue_id', 'comment_id']) },
+    ]);
+    const wrongParent = await verifyTools({
+      plans: commentPlans,
+      fixtures: { probe: { tool: 'list_comments', arguments: { repo: 'r' } }, steps: [{ tool: 'delete_comment', arguments: { repo: 'r', issue_id: 1, comment_id: 10 } }] },
+      call: async (name, a) => {
+        if (name === 'list_comments') return ok([...comments.values()]);
+        if (name === 'get_comment') return comments.has(a.comment_id as number) ? ok(comments.get(a.comment_id as number)) : { isError: true, content: [] };
+        if (name === 'delete_comment') return (comments.delete(a.comment_id as number), ok({}));
+        if (name === 'create_comment') {
+          const item = { id: nextId++, issue_id: 999, body: a.body }; // corrupted parent id
+          comments.set(item.id, item);
+          return ok(item);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(wrongParent.results[0]).toMatchObject({ outcome: 'failed', strategy: 'recreate-from-snapshot' });
+    expect(wrongParent.results[0]!.diffs.some((d) => d.path.endsWith('.issue_id'))).toBe(true);
+
+    // Array probe: dropping literal `state` from created item fails close-created check.
+    const closePlans = planTools(issueTools as McpTool[]);
+    const listIssues = new Map<number, Record<string, unknown>>();
+    let nextIssue = 1;
+    const droppedState = await verifyTools({
+      plans: closePlans,
+      fixtures: { probe: { tool: 'list_issues', arguments: { repo: 'r' } }, steps: [{ tool: 'create_issue', arguments: { repo: 'r', title: 'new' } }] },
+      call: async (name, a) => {
+        if (name === 'list_issues') return ok([...listIssues.values()]);
+        if (name === 'get_issue') return listIssues.has(a.issue_number as number) ? ok(listIssues.get(a.issue_number as number)) : { isError: true, content: [] };
+        if (name === 'create_issue') {
+          const item = { number: nextIssue++, title: a.title, state: 'open' };
+          listIssues.set(item.number, item);
+          return ok(item);
+        }
+        if (name === 'update_issue') {
+          const item = listIssues.get(a.issue_number as number)!;
+          delete item.state;
+          return ok(item);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(droppedState.results[0]).toMatchObject({ outcome: 'failed', strategy: 'close-created' });
+    expect(droppedState.results[0]!.diffs.some((d) => d.path.endsWith('.state'))).toBe(true);
+
+    // Single-object probe: setting wrong literal value (`deleted` instead of `closed`) fails close-created check.
+    let singleObj: Record<string, unknown> = { count: 0, state: 'open' };
+    const wrongSingleLiteral = await verifyTools({
+      plans: closePlans,
+      fixtures: { probe: { tool: 'get_issue', arguments: { repo: 'r', issue_number: 1 } }, steps: [{ tool: 'create_issue', arguments: { repo: 'r', title: 'new' } }] },
+      call: async (name) => {
+        if (name === 'get_issue') return ok({ ...singleObj });
+        if (name === 'create_issue') return ((singleObj = { count: 1, state: 'open' }), ok({ number: 1, title: 'new', state: 'open' }));
+        if (name === 'update_issue') return ((singleObj = { count: 1, state: 'deleted' }), ok({ number: 1, title: 'new', state: 'deleted' }));
+        return { isError: true, content: [] };
+      },
+    });
+    expect(wrongSingleLiteral.results[0]).toMatchObject({ outcome: 'failed', strategy: 'close-created' });
+    expect(wrongSingleLiteral.results[0]!.diffs.some((d) => d.path === '$.state')).toBe(true);
+  });
+
+  it('guards in-flight undo() against concurrent refresh() and double-undo', async () => {
+    const { ToolSession, ToolUndoError } = await import('../src/wrap/session.js');
+    const journal = join(dir, 'wrap-concurrent-undo.jsonl');
+    const store = new FileJournalStore<ToolEntry>(journal);
+    let inverseCalls = 0;
+    let inverseStarted!: () => void;
+    let releaseInverse!: () => void;
+    const started = new Promise<void>((r) => (inverseStarted = r));
+    const release = new Promise<void>((r) => (releaseInverse = r));
+    const session = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      store,
+      call: async (name) => {
+        if (name === 'unstar_repository') {
+          inverseCalls++;
+          inverseStarted();
+          await release;
+        }
+        return { content: [{ type: 'text', text: '{"ok":true}' }] };
+      },
+    });
+    await session.call('star_repository', { repo: 'r' });
+    const first = session.undo(1);
+    await started;
+    await session.refresh();
+    await expect(session.undo(1)).rejects.toBeInstanceOf(ToolUndoError);
+    releaseInverse();
+    await first;
+    expect(inverseCalls).toBe(1);
+    expect(session.journal[0]!.status).toBe('undone');
+  });
+
+  it('handles circular references and toJSON() values in redactSecrets', async () => {
+    const { redactSecrets } = await import('../src/wrap/server.js');
+    const when = new Date('2026-01-01T00:00:00.000Z');
+    const cyclic: Record<string, unknown> = { ok: 1, when, token: when };
+    cyclic.self = cyclic;
+    const secretCyclic: Record<string, unknown> = { user: 'alice' };
+    secretCyclic.self = secretCyclic;
+    cyclic.credentials = secretCyclic;
+    expect(redactSecrets(cyclic)).toEqual({
+      ok: 1,
+      when: '2026-01-01T00:00:00.000Z',
+      token: '‹hidden›',
+      self: '[Circular]',
+      credentials: { user: '‹hidden›', self: '‹circular›' },
+    });
+    // L3: unhidden custom object whose toJSON() yields secret keys is still redacted!
+    const custom = { toJSON: () => ({ ok: true, api_key: 'sk_live_secret' }) };
+    expect(redactSecrets(custom)).toEqual({ ok: true, api_key: '‹hidden›' });
+  });
+
+  it('C5+H10+H11: never picks mutating show_* or destructive tools as snapshots, gates mid-name writes, and validates overrides', async () => {
+    // C5: show_comment paired with hide_comment MUST NOT become snapshot/noop getter of hide_comment!
+    const pairTools: McpTool[] = [
+      { name: 'show_comment', inputSchema: o(['id']) },
+      { name: 'hide_comment', inputSchema: o(['id']) },
+    ];
+    const pairPlans = planTools(pairTools);
+    const hidePlan = pairPlans.find((p) => p.tool === 'hide_comment')!;
+    expect(hidePlan.snapshot).toBeUndefined();
+    const called: string[] = [];
+    const { ToolSession } = await import('../src/wrap/session.js');
+    const s = await ToolSession.open({
+      plans: pairPlans,
+      call: async (name) => (called.push(name), { content: [{ type: 'text', text: '{"ok":true}' }] }),
+    });
+    await s.call('hide_comment', { id: 'c1' });
+    expect(called).toEqual(['hide_comment']); // zero automatic show_comment calls!
+
+    // C5: destructiveHint getter is never selected as snapshot
+    const destPlans = byTool([
+      { name: 'get_item', inputSchema: o(['id']), annotations: { destructiveHint: true } },
+      { name: 'update_item', inputSchema: o(['id', 'title']) },
+    ]);
+    expect(destPlans.update_item!.snapshot).toBeUndefined();
+    expect(destPlans.update_item!.reversibility).toBe('unknown');
+
+    // C5: verifyTools refuses mutating tool as probe without calling it
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const probeCalls: string[] = [];
+    const probeRep = await verifyTools({
+      plans: planTools(issueTools as McpTool[]),
+      call: async (name) => (probeCalls.push(name), { content: [{ type: 'text', text: '{}' }] }),
+      fixtures: { probe: { tool: 'send_email', arguments: { to: 'a@b.com', body: 'hi' } }, steps: [{ tool: 'star_repository', arguments: { repo: 'r' } }] },
+    });
+    expect(probeRep.results[0]!.outcome).toBe('error');
+    expect(probeRep.results[0]!.detail).toMatch(/not read-only/);
+    expect(probeCalls).toEqual([]);
+
+    // H10: mid-name / compound writes after leading read words are gated (NOT no-side-effects)
+    const compoundWrites = ['list_add_item', 'list_delete_item', 'query_update_record', 'get_then_send_email', 'read_delete_file'];
+    const compPlans = byTool(compoundWrites.map((name) => ({ name, inputSchema: o(['id']) })));
+    for (const name of compoundWrites) {
+      expect(compPlans[name]!.strategy, name).not.toBe('no-side-effects');
+    }
+    expect(compPlans.get_then_send_email!.reversibility).toBe('irreversible');
+
+    // H11: invalid overrides cannot suppress approval without a valid inverse/snapshot
+    const ovTools: McpTool[] = [
+      { name: 'send_email', inputSchema: o(['to']) },
+      { name: 'update_page', inputSchema: o(['id', 'title']) },
+      { name: 'delete_page', inputSchema: o(['id']) },
+      { name: 'get_page', inputSchema: o(['id']) },
+    ];
+    const badNoInv = byTool(ovTools, { send_email: { reversibility: 'reversible' } });
+    expect(badNoInv.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    const badNoSnap = byTool(ovTools, { update_page: { inverse: 'update_page', arguments: { id: 'args.id', title: 'before.title' } } });
+    expect(badNoSnap.update_page).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    const badMutSnap = byTool(ovTools, { update_page: { inverse: 'update_page', snapshot: { tool: 'delete_page', arguments: { id: 'args.id' } }, arguments: { id: 'args.id', title: 'before.title' } } });
+    expect(badMutSnap.update_page).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(badMutSnap.update_page!.snapshot).toBeUndefined();
+    const badMissingArg = byTool(ovTools, { send_email: { inverse: 'delete_page', arguments: {} } });
+    expect(badMissingArg.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+  });
+
+  it('C1+H1+H12+M2+M8+M9+M10: wrap dry-run rejection, cross-session undo claim, preview redaction, late-check race, nested id verify, close-state & malformed selectors', async () => {
+    const { runWrap, WrapUsageError } = await import('../src/wrap/cli.js');
+    // C1: wrap --dry-run rejects BEFORE connecting to upstream!
+    await expect(runWrap({ undo: true, all: true, dryRun: true, journal: join(dir, 'none.jsonl'), url: 'http://127.0.0.1:1' }, [])).rejects.toBeInstanceOf(WrapUsageError);
+
+    // M10 + H12: malformed selectors rejected (not coerced to full rollback) and preview redacts literal secrets
+    const { server: up } = createIssuesServer();
+    const [u1, u2] = InMemoryTransport.createLinkedPair();
+    await up.connect(u1);
+    const upstream = new Client({ name: 'u', version: '1' });
+    await upstream.connect(u2);
+    const { server: wrap } = await createWrapServer({
+      upstream,
+      overrides: {
+        star_repository: { inverse: 'unstar_repository', arguments: { repo: 'args.repo', api_key: 'sk_preview_secret' } },
+      },
+    });
+    const agent = new Client({ name: 'a', version: '1' });
+    const [a1, a2] = InMemoryTransport.createLinkedPair();
+    await wrap.connect(a1);
+    await agent.connect(a2);
+    const prev = JSON.parse((((await agent.callTool({ name: 'undogen_preview', arguments: { tool: 'star_repository' } })) as CallToolResult).content[0] as { text: string }).text);
+    expect(prev.undoWith.api_key).toBe('‹hidden›');
+
+    await agent.callTool({ name: 'star_repository', arguments: { repo: 'r1' } });
+    const badTo = (await agent.callTool({ name: 'undogen_undo_all', arguments: { to: 'not-a-number' as unknown as number } })) as CallToolResult;
+    expect(badTo.isError).toBe(true);
+    const badSeq = (await agent.callTool({ name: 'undogen_undo', arguments: { seq: 0 } })) as CallToolResult;
+    expect(badSeq.isError).toBe(true);
+    const jAfter = JSON.parse((((await agent.callTool({ name: 'undogen_journal', arguments: {} })) as CallToolResult).content[0] as { text: string }).text);
+    expect(jAfter.entries[0].status).toBe('active'); // NOT rolled back by malformed selector!
+
+    // H1 + M2: cross-session double-undo claim + late post-write check never resurrects an external undo
+    const { ToolSession } = await import('../src/wrap/session.js');
+    const jRace = join(dir, 'wrap-m2-h1.jsonl');
+    let checkStarted!: () => void;
+    let releaseCheck!: () => void;
+    const checkIn = new Promise<void>((r) => (checkStarted = r));
+    const checkHold = new Promise<void>((r) => (releaseCheck = r));
+    let getCount = 0;
+    const s1 = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      store: new FileJournalStore<ToolEntry>(jRace),
+      call: async (name) => {
+        if (name === 'get_issue') {
+          getCount++;
+          if (getCount === 2) {
+            checkStarted();
+            await checkHold;
+          }
+          return { content: [{ type: 'text', text: JSON.stringify({ number: 1, title: getCount === 1 ? 'old' : 'new' }) }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ number: 1, title: 'new' }) }] };
+      },
+    });
+    const callP = s1.call('update_issue', { repo: 'r', issue_number: 1, title: 'new' });
+    await checkIn;
+    // External session undoes #1 while s1's post-write check is still in flight!
+    const s2 = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      store: new FileJournalStore<ToolEntry>(jRace),
+      call: async () => ({ content: [{ type: 'text', text: JSON.stringify({ number: 1, title: 'old' }) }] }),
+    });
+    await s2.undo(1, { force: true });
+    releaseCheck();
+    await callP;
+    const loaded = await new FileJournalStore<ToolEntry>(jRace).load();
+    expect(loaded[0]!.status).toBe('undone'); // late check did NOT resurrect entry as active!
+
+    // M8 + M9: recreate catches nested owner.id corruption; close-created without literal rejects bogus open->pending transition & accepts dispatch control args
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+    let items: Array<Record<string, unknown>> = [{ id: 1, title: 't', owner: { id: 100 }, tags: ['a', 'b'] }];
+    let nextId = 2;
+    const m8Plans = planTools([
+      { name: 'list_items', inputSchema: o([]) },
+      { name: 'get_item', inputSchema: o(['id']) },
+      { name: 'create_item', inputSchema: o(['title']) },
+      { name: 'delete_item', inputSchema: o(['id']) },
+    ]);
+    const nestedIdDrift = await verifyTools({
+      plans: m8Plans,
+      fixtures: { probe: { tool: 'list_items', arguments: {} }, steps: [{ tool: 'delete_item', arguments: { id: 1 } }] },
+      call: async (name, a) => {
+        if (name === 'list_items') return ok(items);
+        if (name === 'get_item') return ok(items.find((x) => x.id === a.id));
+        if (name === 'delete_item') return ((items = items.filter((x) => x.id !== a.id)), ok({}));
+        if (name === 'create_item') {
+          const created = { id: nextId++, title: a.title, owner: { id: 999 }, tags: ['a', 'b'] }; // nested owner.id corrupted!
+          items.push(created);
+          return ok(created);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(nestedIdDrift.results[0]!.outcome).toBe('failed');
+
+    // M9: close_ticket with NO literal state arg fails when state changes open -> pending (not closed)
+    let tickets: Array<Record<string, unknown>> = [];
+    let nextTicket = 1;
+    const m9Plans = planTools([
+      { name: 'list_tickets', inputSchema: o([]) },
+      { name: 'create_ticket', inputSchema: o(['title']) },
+      { name: 'close_ticket', inputSchema: o(['id']) },
+    ]);
+    const bogusClose = await verifyTools({
+      plans: m9Plans,
+      fixtures: { probe: { tool: 'list_tickets', arguments: {} }, steps: [{ tool: 'create_ticket', arguments: { title: 't' } }] },
+      call: async (name, a) => {
+        if (name === 'list_tickets') return ok(tickets);
+        if (name === 'create_ticket') {
+          const t = { id: nextTicket++, title: a.title, state: 'open' };
+          tickets.push(t);
+          return ok(t);
+        }
+        if (name === 'close_ticket') {
+          const t = tickets.find((x) => x.id === a.id)!;
+          t.state = 'pending'; // NOT closed!
+          return ok(t);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(bogusClose.results[0]!.outcome).toBe('failed');
+  });
+
+  it('P0-2+P0-4 (CR-2+CR-3 wrap): stale undo claim refused, operator forward resolution survives late outcomes, and unified registry blocks resolve', async () => {
+    const { ToolSession } = await import('../src/wrap/session.js');
+    const plans = planTools(issueTools as McpTool[]);
+    const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+
+    // 1. Stale wrap undo owner cannot overwrite replacement claim
+    const pUndo = join(dir, 'wrap-cr2-undo.jsonl');
+    const w = await ToolSession.open({ plans, store: new FileJournalStore<ToolEntry>(pUndo), call: async () => ok({ ok: true }) });
+    await w.call('star_repository', { repo: 'r1' });
+    let aIn!: () => void;
+    let aRel!: () => void;
+    const pAIn = new Promise<void>((r) => (aIn = r));
+    const pAHold = new Promise<void>((r) => (aRel = r));
+    let bIn!: () => void;
+    let bRel!: () => void;
+    const pBIn = new Promise<void>((r) => (bIn = r));
+    const pBHold = new Promise<void>((r) => (bRel = r));
+
+    const sA = await ToolSession.open({
+      plans,
+      store: new FileJournalStore<ToolEntry>(pUndo),
+      call: async () => { aIn(); await pAHold; return ok({ ok: true }); },
+    });
+    const sB = await ToolSession.open({
+      plans,
+      store: new FileJournalStore<ToolEntry>(pUndo),
+      call: async () => { bIn(); await pBHold; return ok({ ok: true }); },
+    });
+    const undoA = sA.undo(1);
+    await pAIn;
+    // Unified live-attempt registry: resolve() refuses live wrap undo unless force: true!
+    await expect(new FileJournalStore<ToolEntry>(pUndo).resolve(1, 'confirmed')).rejects.toThrow(/currently being undone/);
+    await new FileJournalStore<ToolEntry>(pUndo).resolve(1, 'confirmed', { force: true });
+    const undoB = sB.undo(1);
+    await pBIn;
+    const claimB = (await new FileJournalStore<ToolEntry>(pUndo).load())[0]!.undoClaim!.attemptId;
+    aRel();
+    await expect(undoA).rejects.toThrow(/lost claim ownership|superseded/i);
+    expect((await new FileJournalStore<ToolEntry>(pUndo).load())[0]!.undoClaim?.attemptId).toBe(claimB);
+    bRel();
+    await undoB;
+    expect((await new FileJournalStore<ToolEntry>(pUndo).load())[0]!.status).toBe('undone');
+
+    // 2. Unified registry blocks resolve on live wrap pending call + forced resolution survives late success/error/exception
+    for (const resAs of ['void', 'confirmed', 'undone'] as const) {
+      for (const delivery of ['success', 'error', 'throw'] as const) {
+        const pFwd = join(dir, `wrap-cr3-${resAs}-${delivery}.jsonl`);
+        let sentIn!: () => void;
+        let sentRel!: () => void;
+        const pSentIn = new Promise<void>((r) => (sentIn = r));
+        const pSentHold = new Promise<void>((r) => (sentRel = r));
+        const sFwd = await ToolSession.open({
+          plans,
+          store: new FileJournalStore<ToolEntry>(pFwd),
+          approve: async () => true,
+          call: async () => {
+            sentIn();
+            await pSentHold;
+            if (delivery === 'success') return ok({ sent: true });
+            if (delivery === 'error') return { isError: true, content: [{ type: 'text', text: 'failed' }] };
+            throw new Error('transport dropped');
+          },
+        });
+        const callP = sFwd.call('send_email', { to: 'a@b.com', body: 'hi' });
+        await pSentIn;
+        await expect(new FileJournalStore<ToolEntry>(pFwd).resolve(1, resAs)).rejects.toThrow(/currently in progress/);
+        await new FileJournalStore<ToolEntry>(pFwd).resolve(1, resAs, { force: true });
+        sentRel();
+        if (delivery === 'throw') await expect(callP).rejects.toThrow();
+        else await callP;
+        const loaded = await new FileJournalStore<ToolEntry>(pFwd).load();
+        if (resAs === 'void') {
+          expect(loaded).toEqual([]);
+        } else {
+          expect(loaded).toHaveLength(1);
+          expect(loaded[0]!.resolution?.as).toBe(resAs);
+          expect(loaded[0]!.status).toBe(resAs === 'undone' ? 'undone' : 'active');
+        }
+      }
+    }
+  });
+
+  it('P0-5+P0-6 (CR-4+CR-5+HI-8 wrap): rejects malformed/unknown selectors, unknown probes, deep compound writes, contradictory hints, and invalid overrides', async () => {
+    // P0-5: unknown keys, null, and non-safe ints rejected on wrap MCP undo tools with zero rollbacks
+    const { call, data } = await setup();
+    await call('star_repository', { repo: 'r-sel' });
+    for (const bad of [
+      ['undogen_undo', { seq: null }],
+      ['undogen_undo', { seq: 9007199254740992 }],
+      ['undogen_undo', { checkpoint: 1 }],
+      ['undogen_undo_all', { to: null }],
+      ['undogen_undo_all', { to: 9007199254740992 }],
+      ['undogen_undo_all', { checkpoint: 1 }],
+    ] as const) {
+      const res = await call(bad[0], bad[1] as Record<string, unknown>);
+      expect(res.isError, JSON.stringify(bad)).toBe(true);
+    }
+    expect(data(await call('undogen_journal', {})).entries[0].status).toBe('active');
+
+    // P0-6a: unknown but callable verification probe MUST NOT be called!
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const probeCalls: string[] = [];
+    const unknownProbe = await verifyTools({
+      plans: planTools(issueTools as McpTool[]),
+      call: async (name) => (probeCalls.push(name), { content: [{ type: 'text', text: '{}' }] }),
+      fixtures: { probe: { tool: 'mystery_probe_not_in_plans', arguments: {} }, steps: [{ tool: 'star_repository', arguments: { repo: 'r' } }] },
+    });
+    expect(unknownProbe.results[0]!.outcome).toBe('error');
+    expect(probeCalls).toEqual([]);
+
+    // P0-6b: deeper compound writes & contradictory readOnlyHint: true MUST be gated (zero upstream calls!)
+    const deepTools: McpTool[] = [
+      { name: 'get_user_delete_account', inputSchema: o(['id']) },
+      { name: 'read_file_reset_permissions', inputSchema: o(['path']) },
+      { name: 'get_record_update', inputSchema: o(['id']) },
+      { name: 'write_query', inputSchema: o(['sql']), annotations: { readOnlyHint: true } },
+      { name: 'get_secret', inputSchema: o(['id']), annotations: { readOnlyHint: true, destructiveHint: true } },
+    ];
+    const deepPlans = planTools(deepTools);
+    for (const p of deepPlans) {
+      expect(p.strategy, p.tool).not.toBe('no-side-effects');
+    }
+    const { ToolSession } = await import('../src/wrap/session.js');
+    let deepCalled = 0;
+    const deepSess = await ToolSession.open({
+      plans: deepPlans,
+      call: async () => (deepCalled++, { content: [{ type: 'text', text: '{}' }] }),
+    });
+    for (const t of deepTools) {
+      await expect(deepSess.call(t.name, { id: '1', path: '/a', sql: 'DROP TABLE x' })).rejects.toThrow();
+    }
+    expect(deepCalled).toBe(0);
+
+    // P0-6c (HI-8): invalid overrides (nonexistent source arg, optional->required, bare multi-action dispatch, conflicting dispatch literal)
+    const dispatchTools: McpTool[] = [
+      { name: 'send_email', inputSchema: { type: 'object', properties: { to: { type: 'string' }, opt_id: { type: 'string' } }, required: ['to'] } },
+      { name: 'delete_page', inputSchema: o(['id']) },
+      {
+        name: 'manage_item',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['create', 'delete'] },
+            id: { type: 'string' },
+          },
+          required: ['action', 'id'],
+        },
+      },
+    ];
+    const p1 = byTool(dispatchTools, { send_email: { inverse: 'delete_page', arguments: { id: 'args.nonexistent' } } });
+    expect(p1.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    const p2 = byTool(dispatchTools, { send_email: { inverse: 'delete_page', arguments: { id: 'args.opt_id' } } });
+    expect(p2.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    const p3 = byTool(dispatchTools, { send_email: { inverse: 'manage_item', arguments: { id: 'args.to' } } });
+    expect(p3.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    const p4 = byTool(dispatchTools, { send_email: { inverse: 'manage_item#delete', arguments: { id: 'args.to', action: 'create' } } });
+    expect(p4.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(p4.send_email!.reasons.join(' ')).toMatch(/conflicts with override argument/);
+
+    // P3-C4: expanded compound tail/medial write verbs are gated, while legitimate noun-bearing reads stay read-only
+    const compoundReadWrite = byTool([
+      { name: 'get_user_grant_access', inputSchema: o(['id']) },
+      { name: 'read_project_deploy', inputSchema: o(['id']) },
+      { name: 'get_file_set_permissions', inputSchema: o(['id']) },
+      { name: 'list_commits', inputSchema: o([]) },
+      { name: 'get_commit_status', inputSchema: o(['sha']) },
+      { name: 'get_permission_set', inputSchema: o(['id']) },
+      { name: 'list_runs', inputSchema: o([]) },
+    ]);
+    expect(compoundReadWrite.get_user_grant_access).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(compoundReadWrite.read_project_deploy).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(compoundReadWrite.get_file_set_permissions).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(compoundReadWrite.list_commits).toMatchObject({ strategy: 'no-side-effects' });
+    expect(compoundReadWrite.get_commit_status).toMatchObject({ strategy: 'no-side-effects' });
+    expect(compoundReadWrite.get_permission_set).toMatchObject({ strategy: 'no-side-effects' });
+    expect(compoundReadWrite.list_runs).toMatchObject({ strategy: 'no-side-effects' });
+
+    // P3-C4: nominally read-only tool with unsafe boolean flag (overwrite: true) is refused in ToolSession.call AND verifyTools probes!
+    const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+    const unsafeReadTools: McpTool[] = [
+      {
+        name: 'get_cache',
+        inputSchema: { type: 'object', properties: { key: { type: 'string' }, overwrite: { type: 'boolean' } }, required: ['key'] },
+      },
+      { name: 'star_repo', inputSchema: o(['repo']) },
+      { name: 'unstar_repo', inputSchema: o(['repo']) },
+    ];
+    let unsafeProbeCalls = 0;
+    const unsafePlans = planTools(unsafeReadTools);
+    const unsafeSess = await ToolSession.open({
+      plans: unsafePlans,
+      approve: async () => false,
+      call: async () => {
+        unsafeProbeCalls++;
+        return ok({ ok: true });
+      },
+    });
+    await expect(unsafeSess.call('get_cache', { key: 'k', overwrite: true })).rejects.toThrow();
+    expect(unsafeProbeCalls).toBe(0);
+    const unsafeVerify = await verifyTools({
+      plans: unsafePlans,
+      fixtures: {
+        probe: { tool: 'get_cache', arguments: { key: 'k', overwrite: true } },
+        steps: [{ tool: 'star_repo', arguments: { repo: 'r' } }],
+      },
+      call: async () => {
+        unsafeProbeCalls++;
+        return ok({ ok: true });
+      },
+    });
+    expect(unsafeVerify.results[0]!.outcome).toBe('error');
+    expect(unsafeVerify.results[0]!.detail).toMatch(/overwrite/);
+    expect(unsafeProbeCalls).toBe(0);
+
+    // P3-H5: result.* and before.* schema/phase validation + pre-transmission snapshot value gating
+    const schemaOvTools: McpTool[] = [
+      {
+        name: 'send_email',
+        inputSchema: o(['to']),
+        outputSchema: { type: 'object', properties: { message_id: { type: 'string' }, optional_tag: { type: 'string' } }, required: ['message_id'] },
+      },
+      {
+        name: 'get_record',
+        inputSchema: o(['id']),
+        outputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+      },
+      { name: 'get_untyped', inputSchema: o(['id']) },
+      { name: 'update_record', inputSchema: o(['id']) },
+      { name: 'delete_record', inputSchema: o(['id']) },
+      { name: 'restore_record', inputSchema: o(['id', 'title']) },
+    ];
+    // Nonexistent result field rejected against declared outputSchema
+    const h5BadResult = byTool(schemaOvTools, { send_email: { inverse: 'delete_record', arguments: { id: 'result.nonexistent' } } });
+    expect(h5BadResult.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(h5BadResult.send_email!.reasons.join(' ')).toMatch(/nonexistent result\.nonexistent/);
+    // Optional result field mapped to required inverse arg rejected
+    const h5OptResult = byTool(schemaOvTools, { send_email: { inverse: 'delete_record', arguments: { id: 'result.optional_tag' } } });
+    expect(h5OptResult.send_email).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    // Snapshot referencing result.* rejected (unavailable at snapshot phase)
+    const h5BadSnapPhase = byTool(schemaOvTools, {
+      update_record: {
+        snapshot: { tool: 'get_record', arguments: { id: 'result.id' } },
+        inverse: 'restore_record',
+        arguments: { id: 'args.id', title: 'before.title' },
+      },
+    });
+    expect(h5BadSnapPhase.update_record).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(h5BadSnapPhase.update_record!.reasons.join(' ')).toMatch(/snapshot argument/);
+    // Nonexistent before.* field rejected against snapshot outputSchema
+    const h5BadBefore = byTool(schemaOvTools, {
+      update_record: {
+        snapshot: { tool: 'get_record', arguments: { id: 'args.id' } },
+        inverse: 'restore_record',
+        arguments: { id: 'args.id', title: 'before.nonexistent' },
+      },
+    });
+    expect(h5BadBefore.update_record).toMatchObject({ reversibility: 'unknown', strategy: 'none' });
+    expect(h5BadBefore.update_record!.reasons.join(' ')).toMatch(/nonexistent before\.nonexistent/);
+    // Untyped snapshot returning missing required before.title gates BEFORE forward call runs!
+    const h5RuntimePlans = planTools(schemaOvTools, {
+      update_record: {
+        snapshot: { tool: 'get_untyped', arguments: { id: 'args.id' } },
+        inverse: 'restore_record',
+        arguments: { id: 'args.id', title: 'before.title' },
+      },
+    });
+    let forwardWrites = 0;
+    const h5Sess = await ToolSession.open({
+      plans: h5RuntimePlans,
+      approve: async () => false,
+      call: async (name) => {
+        if (name === 'get_untyped') return ok({ id: '1' }); // missing `title`!
+        forwardWrites++;
+        return ok({ ok: true });
+      },
+    });
+    await expect(h5Sess.call('update_record', { id: '1' })).rejects.toThrow();
+    expect(forwardWrites).toBe(0);
+  });
+
+  it('P1-5+P1-6+P1-7+P1-8 (HI-7+HI-9+HI-10+ME-6+ME-7+ME-8 wrap): legacy wrap fingerprint, cross-session cascade, verify drift, redaction, and dual elicitation', async () => {
+    const { ToolSession, ToolDependencyError } = await import('../src/wrap/session.js');
+    const { verifyTools } = await import('../src/wrap/verify.js');
+    const { createHash } = await import('node:crypto');
+    const ok = (v: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(v) }] });
+
+    // P1-5: legacy pre-v2 wrap journal entry (numeric key sorted first by V8) still blocks replay
+    const legacyArgs = { to: 'a@b.com', body: 'hi', meta: { '2': 'b', '10': 'a' } };
+    const legacyV8String = '{"arguments":{"body":"hi","meta":{"2":"b","10":"a"},"to":"a@b.com"},"tool":"send_email"}';
+    const legacyFp = createHash('sha256').update(legacyV8String).digest('hex').slice(0, 32);
+    const jLegacy = join(dir, 'wrap-legacy-fp.jsonl');
+    await new FileJournalStore<ToolEntry>(jLegacy).save({
+      kind: 'tool',
+      seq: 1,
+      session: 'old',
+      at: '2026-01-01T00:00:00.000Z',
+      tool: 'send_email',
+      arguments: legacyArgs,
+      reversibility: 'irreversible',
+      strategy: 'none',
+      fingerprint: legacyFp,
+      status: 'active',
+    });
+    const sLeg = await ToolSession.open({
+      plans: planTools(issueTools as McpTool[]),
+      store: new FileJournalStore<ToolEntry>(jLegacy),
+      approve: async () => false,
+      call: async () => ok({ ok: true }),
+    });
+    await expect(sLeg.call('send_email', { to: 'a@b.com', body: 'hi', meta: { '10': 'a', '2': 'b' } })).rejects.toThrow(/Refusing to repeat/);
+
+    // P1-6 (HI-10 + P3-H4): concurrent cross-session dependent inserted AFTER observing parent claim AND right before parent inverse send
+    const jCasc = join(dir, 'wrap-hi10-cascade.jsonl');
+    const plans = planTools(issueTools as McpTool[]);
+    const issueMock = async (n: string, a: Record<string, unknown>) => {
+      if (n === 'create_issue') return ok({ number: 7, title: a.title });
+      if (n === 'get_issue') return ok({ number: 7, title: 'parent', state: 'open' });
+      return ok({ number: 7, title: a.title ?? 'parent', state: a.state ?? 'open' });
+    };
+    const sA = await ToolSession.open({ plans, store: new FileJournalStore<ToolEntry>(jCasc), session: 'sess-a', call: issueMock });
+    const sB = await ToolSession.open({ plans, store: new FileJournalStore<ToolEntry>(jCasc), session: 'sess-b', call: issueMock });
+    await sA.call('create_issue', { repo: 'r', title: 'parent' });
+    await sA.call('update_issue', { repo: 'r', issue_number: 7, title: 'child-a' });
+    const rawStore = new FileJournalStore<ToolEntry>(jCasc);
+    let parentClaimObserved = false;
+    let bInjected = false;
+    let bSeq = 0;
+    const raceStore: typeof rawStore = Object.create(rawStore);
+    raceStore.updateFor = async (consumer, fn) => {
+      if (parentClaimObserved && !bInjected) {
+        bInjected = true;
+        const res = await sB.call('update_issue', { repo: 'r', issue_number: 7, title: 'child-b' });
+        bSeq = res.entry!.seq;
+      }
+      return rawStore.updateFor(consumer, (newer, append, meta) =>
+        fn(
+          newer,
+          async (entry) => {
+            await append(entry);
+            if (entry.seq === 1 && entry.undoClaim && !entry.undoClaim.sent) {
+              parentClaimObserved = true;
+            }
+          },
+          meta,
+        ),
+      );
+    };
+    let parentCloseCalls = 0;
+    const sRace = await ToolSession.open({
+      plans,
+      store: raceStore,
+      session: 'sess-a',
+      call: async (n, a) => {
+        if (n === 'update_issue' && a.state === 'closed') parentCloseCalls++;
+        return ok({ number: 7, title: 'parent', state: 'open' });
+      },
+    });
+    await expect(sRace.undo(1, { cascade: true, cascadeWithin: 'sess-a' })).rejects.toThrow(ToolDependencyError);
+    expect(parentClaimObserved).toBe(true);
+    expect(bInjected).toBe(true);
+    expect(parentCloseCalls).toBe(0);
+    expect((await new FileJournalStore<ToolEntry>(jCasc).load()).find((e) => e.seq === bSeq)!.status).toBe('active');
+
+    // P3-C2 (wrap): superseded undo paused in conflict check MUST NOT invoke upstream inverse tool!
+    const jC2w = join(dir, 'wrap-p3-c2-presend.jsonl');
+    const wA = await ToolSession.open({ plans, store: new FileJournalStore<ToolEntry>(jC2w), session: 'sess-a', call: issueMock });
+    await wA.call('create_issue', { repo: 'r', title: 'parent' });
+    let wCheckPaused!: () => void;
+    let wCheckRelease!: () => void;
+    const pWIn = new Promise<void>((r) => (wCheckPaused = r));
+    const pWHold = new Promise<void>((r) => (wCheckRelease = r));
+    let staleInvokes = 0;
+    const wStale = await ToolSession.open({
+      plans,
+      store: new FileJournalStore<ToolEntry>(jC2w),
+      call: async (n, a) => {
+        if (n === 'get_issue') {
+          wCheckPaused();
+          await pWHold;
+          return ok({ number: 7, title: 'parent', state: 'open' });
+        }
+        staleInvokes++;
+        return ok({ number: 7, state: a.state ?? 'closed' });
+      },
+    });
+    const pWStale = wStale.undo(1);
+    await pWIn;
+    await new FileJournalStore<ToolEntry>(jC2w).resolve(1, 'confirmed', { force: true });
+    let winnerInvokes = 0;
+    const wWinner = await ToolSession.open({
+      plans,
+      store: new FileJournalStore<ToolEntry>(jC2w),
+      call: async (n, a) => {
+        if (n === 'get_issue') return ok({ number: 7, title: 'parent', state: 'open' });
+        winnerInvokes++;
+        return ok({ number: 7, state: a.state ?? 'closed' });
+      },
+    });
+    await wWinner.undo(1);
+    expect(winnerInvokes).toBe(1);
+    wCheckRelease();
+    await expect(pWStale).rejects.toThrow(/lost claim ownership before sending/);
+    expect(staleInvokes).toBe(0);
+
+    // P1-7 (ME-6 + ME-7 + P3-M5 + P3-M6): unrelated sibling ID corruption, modified-in-place ID corruption,
+    // nested owner.state corruption, unchanged contradictory close status (with & without literals)
+    let items: Array<Record<string, unknown>> = [
+      { id: 1, title: 'target' },
+      { id: 2, title: 'sibling' },
+    ];
+    let nextId = 10;
+    const recPlans = planTools([
+      { name: 'list_items', inputSchema: o([]) },
+      { name: 'get_item', inputSchema: o(['id']) },
+      { name: 'create_item', inputSchema: o(['title']) },
+      { name: 'delete_item', inputSchema: o(['id']) },
+    ]);
+    const siblingDrift = await verifyTools({
+      plans: recPlans,
+      fixtures: { probe: { tool: 'list_items', arguments: {} }, steps: [{ tool: 'delete_item', arguments: { id: 1 } }] },
+      call: async (name, a) => {
+        if (name === 'list_items') return ok(items);
+        if (name === 'get_item') return ok(items.find((x) => x.id === a.id));
+        if (name === 'delete_item') return ((items = items.filter((x) => x.id !== a.id)), ok({}));
+        if (name === 'create_item') {
+          const created = { id: nextId++, title: a.title };
+          items.push(created);
+          items[0]!.id = 999; // CORRUPTED sibling top-level ID!
+          return ok(created);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(siblingDrift.results[0]!.outcome).toBe('failed');
+
+    // P3-M5 (wrap): item temporarily modified in place (NOT deleted!) whose top-level ID changes in restored MUST FAIL!
+    let modItems: Array<Record<string, unknown>> = [
+      { id: 1, title: 'target' },
+      { id: 2, title: 'sibling-temp' },
+    ];
+    const modifiedSiblingDrift = await verifyTools({
+      plans: recPlans,
+      fixtures: { probe: { tool: 'list_items', arguments: {} }, steps: [{ tool: 'delete_item', arguments: { id: 1 } }] },
+      call: async (name, a) => {
+        if (name === 'list_items') return ok(modItems);
+        if (name === 'get_item') return ok(modItems.find((x) => x.id === a.id));
+        if (name === 'delete_item') {
+          // Delete id:1, AND temporarily modify sibling id:2's title (sibling was NOT deleted!)
+          modItems = [{ id: 2, title: 'sibling-temp-during-delete' }];
+          return ok({});
+        }
+        if (name === 'create_item') {
+          // Restore id:1 as id:11, restore sibling's title, BUT corrupt sibling's ID 2 -> 222!
+          modItems = [
+            { id: 222, title: 'sibling-temp' },
+            { id: 11, title: a.title },
+          ];
+          return ok(modItems[1]);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(modifiedSiblingDrift.results[0]!.outcome).toBe('failed');
+
+    // ME-7: nested owner.state corruption AND unchanged contradictory close status (with & without literals!)
+    const closePlans = planTools([
+      { name: 'list_tickets', inputSchema: o([]) },
+      { name: 'create_ticket', inputSchema: o(['title']) },
+      { name: 'close_ticket', inputSchema: o(['id']) },
+    ]);
+    let tickets1: Array<Record<string, unknown>> = [];
+    const nestedStateDrift = await verifyTools({
+      plans: closePlans,
+      fixtures: { probe: { tool: 'list_tickets', arguments: {} }, steps: [{ tool: 'create_ticket', arguments: { title: 't' } }] },
+      call: async (name, a) => {
+        if (name === 'list_tickets') return ok(tickets1);
+        if (name === 'create_ticket') return ((tickets1 = [{ id: 1, title: a.title, state: 'open', owner: { state: 'active' } }]), ok(tickets1[0]));
+        if (name === 'close_ticket') {
+          tickets1[0] = { id: 1, title: 't', state: 'closed', owner: { state: 'disabled' } }; // nested owner.state corrupted!
+          return ok(tickets1[0]);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(nestedStateDrift.results[0]!.outcome).toBe('failed');
+
+    // P3-M6: unchanged contradictory status { state: "open", active: true } -> { state: "closed", active: true } fails BOTH without and with literals!
+    let ticketsUnchanged: Array<Record<string, unknown>> = [];
+    const unchangedContradiction = await verifyTools({
+      plans: closePlans,
+      fixtures: { probe: { tool: 'list_tickets', arguments: {} }, steps: [{ tool: 'create_ticket', arguments: { title: 't' } }] },
+      call: async (name, a) => {
+        if (name === 'list_tickets') return ok(ticketsUnchanged);
+        if (name === 'create_ticket') return ((ticketsUnchanged = [{ id: 1, title: a.title, state: 'open', active: true }]), ok(ticketsUnchanged[0]));
+        if (name === 'close_ticket') {
+          ticketsUnchanged[0] = { id: 1, title: 't', state: 'closed', active: true }; // active stayed true!
+          return ok(ticketsUnchanged[0]);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(unchangedContradiction.results[0]!.outcome).toBe('failed');
+
+    const closeLiteralPlans = planTools(
+      [
+        { name: 'list_tickets', inputSchema: o([]) },
+        { name: 'create_ticket', inputSchema: o(['title']) },
+        { name: 'update_ticket', inputSchema: { type: 'object', properties: { id: { type: 'number' }, state: { type: 'string', enum: ['open', 'closed'] } }, required: ['id'] } },
+      ],
+    );
+    let ticketsLit: Array<Record<string, unknown>> = [];
+    const literalContradiction = await verifyTools({
+      plans: closeLiteralPlans,
+      fixtures: { probe: { tool: 'list_tickets', arguments: {} }, steps: [{ tool: 'create_ticket', arguments: { title: 't' } }] },
+      call: async (name, a) => {
+        if (name === 'list_tickets') return ok(ticketsLit);
+        if (name === 'create_ticket') return ((ticketsLit = [{ id: 1, title: a.title, state: 'open', active: true }]), ok(ticketsLit[0]));
+        if (name === 'update_ticket') {
+          ticketsLit[0] = { id: 1, title: 't', state: a.state, active: true }; // literal state='closed' matched, but active is still true!
+          return ok(ticketsLit[0]);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(literalContradiction.results[0]!.outcome).toBe('failed');
+
+    // P1-8 (HI-9 + P3-H6 + P3-H7): wrap verify genuinely executes update, detects diff & upstream error secrets,
+    // AND distinct probes differing only in secret-named args NEVER collapse!
+    const secCanary1 = 'WRAP_PROBE_SECRET_111';
+    const secCanary2 = 'WRAP_DIFF_PW_222';
+    const secCanary3 = 'WRAP_PROBE_SECRET_333';
+    let secState = { id: 1, password: 'initial_pw' };
+    let secUpdateCalls = 0;
+    const secVerify = await verifyTools({
+      plans: planTools([
+        { name: 'get_secret_item', inputSchema: o(['id', 'api_key']) },
+        { name: 'update_secret_item', inputSchema: o(['id', 'api_key', 'password']) },
+      ]),
+      fixtures: {
+        probe: { tool: 'get_secret_item', arguments: { id: 1, api_key: secCanary1 } },
+        steps: [{ tool: 'update_secret_item', arguments: { id: 1, api_key: secCanary1, password: secCanary2 } }],
+      },
+      call: async (name, a) => {
+        if (name === 'get_secret_item') return ok(secState);
+        if (name === 'update_secret_item') {
+          secUpdateCalls++;
+          // Undo drifts password instead of restoring initial_pw -> real failure diff on password field!
+          secState = { id: 1, password: secUpdateCalls === 1 ? String(a.password) : `${secCanary2}_LEAKED_AFTER_UNDO` };
+          return ok(secState);
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(secUpdateCalls).toBe(2); // forward + undo both genuinely ran!
+    expect(secVerify.results[0]!.outcome).toBe('failed');
+    expect(secVerify.results[0]!.diffs.some((d) => d.path.includes('password'))).toBe(true);
+    const secVerifyJson = JSON.stringify(secVerify);
+    expect(secVerifyJson).not.toContain(secCanary1);
+    expect(secVerifyJson).not.toContain(secCanary2);
+
+    // P3-H6: upstream tool error text echoing secret canary is scrubbed from verifyTools report & ToolSession.undo!
+    const errLeakVerify = await verifyTools({
+      plans: planTools([
+        { name: 'get_secret_item', inputSchema: o(['id', 'api_key']) },
+        { name: 'update_secret_item', inputSchema: o(['id', 'api_key', 'password']) },
+      ]),
+      fixtures: {
+        probe: { tool: 'get_secret_item', arguments: { id: 1, api_key: secCanary1 } },
+        steps: [{ tool: 'update_secret_item', arguments: { id: 1, api_key: secCanary1, password: secCanary2 } }],
+      },
+      call: async (name) => {
+        if (name === 'get_secret_item') return ok({ id: 1, password: 'orig' });
+        return { isError: true, content: [{ type: 'text', text: `auth failed for api_key=${secCanary1} password=${secCanary2}` }] };
+      },
+    });
+    expect(errLeakVerify.results[0]!.outcome).toBe('error');
+    expect(JSON.stringify(errLeakVerify)).not.toContain(secCanary1);
+    expect(JSON.stringify(errLeakVerify)).not.toContain(secCanary2);
+
+    // P3-H7: two distinct probes differing ONLY in secret-named `api_key` MUST NOT overwrite each other!
+    const accounts: Record<string, { balance: number }> = {
+      [secCanary1]: { balance: 100 },
+      [secCanary3]: { balance: 200 },
+    };
+    const multiProbeVerify = await verifyTools({
+      plans: planTools([
+        { name: 'get_account', inputSchema: o(['api_key']) },
+        { name: 'star_repo', inputSchema: o(['repo']) },
+        { name: 'unstar_repo', inputSchema: o(['repo']) },
+      ]),
+      fixtures: {
+        probe: [
+          { tool: 'get_account', arguments: { api_key: secCanary1 } },
+          { tool: 'get_account', arguments: { api_key: secCanary3 } },
+        ],
+        steps: [{ tool: 'star_repo', arguments: { repo: 'acme' } }],
+      },
+      call: async (name, a) => {
+        if (name === 'get_account') return ok({ ...accounts[String(a.api_key)] });
+        if (name === 'star_repo') {
+          accounts[secCanary1]!.balance = 50; // account 1 mutated
+          return ok({ ok: true });
+        }
+        if (name === 'unstar_repo') {
+          accounts[secCanary1]!.balance = 75; // account 1 NOT restored (drifted!), while account 2 stays 200!
+          return ok({ ok: true });
+        }
+        return { isError: true, content: [] };
+      },
+    });
+    expect(multiProbeVerify.results[0]!.outcome).toBe('failed');
+    expect(multiProbeVerify.results[0]!.diffs.some((d) => d.path === '$.balance' && d.before === 100 && d.after === 75)).toBe(true);
+    expect(JSON.stringify(multiProbeVerify)).not.toContain(secCanary1);
+    expect(JSON.stringify(multiProbeVerify)).not.toContain(secCanary3);
+
+    // Truthy coerced unsafeFlags ("true", 1) are treated as unsafe in read-auth, calls, and probes!
+    const { isAuthorizedReadCall } = await import('../src/wrap/plans.js');
+    const [coercedPlan] = planTools([
+      {
+        name: 'get_report',
+        inputSchema: { type: 'object', properties: { id: { type: 'string' }, overwrite: { type: 'boolean' } }, required: ['id'] },
+        annotations: { readOnlyHint: true },
+      },
+    ]);
+    expect(isAuthorizedReadCall(coercedPlan!, { id: 'r1', overwrite: false }).ok).toBe(true);
+    expect(isAuthorizedReadCall(coercedPlan!, { id: 'r1', overwrite: 'true' }).ok).toBe(false);
+    expect(isAuthorizedReadCall(coercedPlan!, { id: 'r1', overwrite: 1 }).ok).toBe(false);
+    let coercedCalled = 0;
+    const coercedSession = await ToolSession.open({
+      plans: [coercedPlan!],
+      call: async () => {
+        coercedCalled++;
+        return ok({ ok: true });
+      },
+    });
+    await expect(coercedSession.call('get_report', { id: 'r1', overwrite: 'true' })).rejects.toThrow(/overwrite: "true"/);
+    await expect(coercedSession.call('get_report', { id: 'r1', overwrite: 1 })).rejects.toThrow(/overwrite: 1/);
+    expect(coercedCalled).toBe(0);
+
+    // P3-M8 (wrap CLI): incompatible wrap flag modes & malformed selectors rejected BEFORE connecting upstream!
+    const { runWrap, WrapUsageError } = await import('../src/wrap/cli.js');
+    const unreachable = 'http://127.0.0.1:1/never-connect';
+    await expect(runWrap({ analyze: true, undo: true, journal: jCasc, url: unreachable }, [])).rejects.toBeInstanceOf(WrapUsageError);
+    await expect(runWrap({ analyze: true, seq: '1', url: unreachable }, [])).rejects.toBeInstanceOf(WrapUsageError);
+    await expect(runWrap({ undo: true, seq: 'abc', journal: jCasc, url: unreachable }, [])).rejects.toBeInstanceOf(WrapUsageError);
+    await expect(runWrap({ undo: true, all: true, json: true, journal: jCasc, url: unreachable }, [])).rejects.toBeInstanceOf(WrapUsageError);
+
+    // P1-8 (ME-8): wrap MCP elicitation prompt displays BOTH inProgress and replayOf (inProgress first)
+    const prompts: string[] = [];
+    let firstElicitEntered!: () => void;
+    let releaseFirstElicit!: () => void;
+    const pFirstElicit = new Promise<void>((r) => (firstElicitEntered = r));
+    const pHoldFirstElicit = new Promise<void>((r) => (releaseFirstElicit = r));
+    const { server: upDual } = createIssuesServer();
+    const [du1, du2] = InMemoryTransport.createLinkedPair();
+    await upDual.connect(du1);
+    const upClientDual = new Client({ name: 'u-dual', version: '1' });
+    await upClientDual.connect(du2);
+    const { server: wrapDual } = await createWrapServer({ upstream: upClientDual, irreversible: 'ask' });
+    const agentDual = new Client({ name: 'a-dual', version: '1' }, { capabilities: { elicitation: { form: {} } } });
+    let elicitCount = 0;
+    agentDual.setRequestHandler(ElicitRequestSchema, async (req) => {
+      elicitCount++;
+      prompts.push((req.params as { message: string }).message);
+      if (elicitCount === 1) return { action: 'accept', content: { approve: true } };
+      if (elicitCount === 2) {
+        firstElicitEntered();
+        await pHoldFirstElicit;
+        return { action: 'accept', content: { approve: false } };
+      }
+      return { action: 'accept', content: { approve: false } };
+    });
+    const [da1, da2] = InMemoryTransport.createLinkedPair();
+    await wrapDual.connect(da1);
+    await agentDual.connect(da2);
+    // 1st call completes -> historical replayOf #1
+    await agentDual.callTool({ name: 'send_email', arguments: { to: 'dual@x.com', body: 'same' } });
+    // 2nd call pauses in elicitation -> creates live inProgress #2
+    const p2 = agentDual.callTool({ name: 'send_email', arguments: { to: 'dual@x.com', body: 'same' } });
+    await pFirstElicit;
+    // 3rd call sees BOTH inProgress (#2) and replayOf (#1)!
+    await agentDual.callTool({ name: 'send_email', arguments: { to: 'dual@x.com', body: 'same' } });
+    releaseFirstElicit();
+    await p2;
+    const thirdPrompt = prompts[2]!;
+    expect(thirdPrompt).toContain("hasn't finished yet");
+    expect(thirdPrompt).toContain('#1');
+    expect(thirdPrompt.indexOf("hasn't finished yet")).toBeLessThan(thirdPrompt.indexOf('#1'));
   });
 });

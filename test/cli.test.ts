@@ -65,7 +65,8 @@ describe('cli', () => {
     expect(html).not.toMatch(/<script|https?:\/\/(?!127)/); // self-contained
     const report = JSON.parse(await readFile(join(dir, 'out/report.json'), 'utf8'));
     const diff = report.results.find((x: any) => x.operationId === 'deleteTodo').diffs[0];
-    expect(diff.before).toEqual({ text: '‹redacted string(16)›' });
+    expect(diff.before).toMatchObject({ text: '‹redacted string(16)›' });
+    expect(Object.values(diff.before).every((v) => typeof v === 'string' && v.startsWith('‹redacted string('))).toBe(true);
   });
 
   it('--strict also fails on inconclusive results', async () => {
@@ -262,5 +263,69 @@ describe('cli: review fixes', () => {
     await agent.undo(2); // #2 is already undone
     const out = await run('undo', spec, '--base-url', server.url, '--journal', journal);
     expect(out.stdout).toContain(`↺ #1 createTodo  DELETE /todos/${id}`);
+  });
+
+  it('verify exits 1 when operations error (e.g. dead sandbox)', async () => {
+    const r = await run('verify', spec, '--base-url', 'http://127.0.0.1:1', '--only', 'createTodo');
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain('0 verified · 0 failed · 0 gated · 1 errors');
+  });
+
+  it('journal masks secret keys in ToolEntry arguments and inverse arguments', async () => {
+    const journal = join(dir, 'wrap-secrets.jsonl');
+    await writeFile(
+      journal,
+      JSON.stringify({
+        kind: 'tool',
+        seq: 1,
+        session: 's1',
+        at: '2026-01-01T00:00:00.000Z',
+        tool: 'create_secret',
+        arguments: { api_key: 'sk_live_secret', credentials: { user: 'alice', pass: 'hunter2' }, tokens: ['tok_1'] },
+        plan: { reversibility: 'reversible', strategy: 'paired-action', confidence: 0.9 },
+        inverse: { tool: 'delete_secret', arguments: { token: 'inv_tok_999', name: 'main' } },
+        status: 'active',
+        undone: false,
+      }) + '\n',
+    );
+    const out = (await run('journal', '--journal', journal)).stdout;
+    expect(out).not.toContain('sk_live_secret');
+    expect(out).not.toContain('alice');
+    expect(out).not.toContain('hunter2');
+    expect(out).not.toContain('tok_1');
+    expect(out).not.toContain('inv_tok_999');
+    expect(out).toContain('redacted string');
+    expect(out).toContain('"name":"main"');
+  });
+
+  it('C1+L2: rejects --dry-run on unsupported commands (zero upstream calls) and rejects non-decimal --seq/--after', async () => {
+    const journal = join(dir, 'dry-guard.jsonl');
+    await writeFile(journal, '');
+    const wrapDry = await run('wrap', '--journal', journal, '--undo', '--all', '--dry-run', '--url', 'http://127.0.0.1:1');
+    expect(wrapDry.code).toBe(2);
+    expect(wrapDry.stderr).toMatch(/--dry-run is not supported/);
+
+    const verifyDry = await run('verify', spec, '--base-url', 'http://127.0.0.1:1', '--dry-run');
+    expect(verifyDry.code).toBe(2);
+    expect(verifyDry.stderr).toMatch(/--dry-run is only supported/);
+
+    // L2: empty string, hex, and zero selectors rejected cleanly with exit 2
+    expect((await run('undo', spec, '--base-url', server.url, '--journal', journal, '--after', '')).code).toBe(2);
+    expect((await run('undo', spec, '--base-url', server.url, '--journal', journal, '--after', '0x10')).code).toBe(2);
+    expect((await run('undo', spec, '--base-url', server.url, '--journal', journal, '--seq', '0')).code).toBe(2);
+    expect((await run('undo', spec, '--base-url', server.url, '--journal', journal, '--seq', '1e2')).code).toBe(2);
+
+    // P1-8 (HI-9) + Low (wrap/cli safe-int): wrap --analyze --json redacts literal override secrets & wrap --undo rejects non-safe ints
+    const ovPath = join(dir, 'secret-overrides.json');
+    await writeFile(
+      ovPath,
+      JSON.stringify({
+        star_repository: { inverse: 'unstar_repository', arguments: { repo: 'args.repo', api_key: 'CANARY_WRAP_ANALYZE_KEY' } },
+      }),
+    );
+    const analyzeOut = await run('wrap', '--analyze', '--json', '--overrides', ovPath, '--', tsx, join(root, 'test/fixtures/issues-mcp-server.ts'));
+    expect(analyzeOut.code).toBe(0);
+    expect(analyzeOut.stdout).not.toContain('CANARY_WRAP_ANALYZE_KEY');
+    expect((await run('wrap', '--journal', journal, '--undo', '--seq', '9007199254740992', '--url', 'http://127.0.0.1:1')).code).toBe(2);
   });
 });

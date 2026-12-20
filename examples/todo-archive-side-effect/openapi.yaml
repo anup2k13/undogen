@@ -1,0 +1,53 @@
+openapi: 3.0.3
+info:
+  title: Todo Archive Side-Effect (minimal repro)
+  version: 1.0.0
+  description: |
+    Minimal subset of examples/todo-api/openapi.yaml reproducing the hidden
+    side effect where POST /todos/{todoId}/archive also sets done: true and
+    POST /todos/{todoId}/unarchive does not reset it.
+paths:
+  /todos/{todoId}:
+    parameters:
+      - { name: todoId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTodo
+      responses:
+        '200':
+          description: A todo
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Todo' }
+  /todos/{todoId}/archive:
+    parameters:
+      - { name: todoId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: archiveTodo
+      responses:
+        '200':
+          description: Archived
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Todo' }
+  /todos/{todoId}/unarchive:
+    parameters:
+      - { name: todoId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: unarchiveTodo
+      responses:
+        '200':
+          description: Unarchived
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Todo' }
+components:
+  schemas:
+    Todo:
+      type: object
+      properties:
+        id: { type: string, readOnly: true }
+        title: { type: string }
+        done: { type: boolean }
+        archived: { type: boolean, readOnly: true }
+        createdAt: { type: string, format: date-time, readOnly: true }
+        updatedAt: { type: string, format: date-time, readOnly: true }

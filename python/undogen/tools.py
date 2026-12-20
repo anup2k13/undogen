@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from .client import UndoableClient, UndogenError
+from .redact import redact_path_for_display
 
 UNDO_TOOLS = ("undogen_undo", "undogen_undo_all", "undogen_journal", "undogen_preview", "undogen_checkpoint")
+_MAX_SAFE_INT = 9007199254740991
 
 
 def describe_template(t: Optional[dict]) -> Optional[str]:
@@ -46,15 +48,79 @@ class ToolDefinition:
     operation_id: Optional[str] = None
     #: True when the operation is irreversible or unknown, so a human should approve each call.
     needs_approval: bool = False
+    #: Optional per-call approval predicate for dispatch tools (e.g. undogen_call in compact mode).
+    needs_approval_for: Optional[Callable[[Dict[str, Any]], bool]] = None
 
     def execute(self, **arguments: Any) -> Any:
         """Call the tool with the model's arguments, without human approval."""
         return self.run(dict(arguments), False)
 
 
+def _assert_allowed_keys(arguments: Dict[str, Any], allowed: Set[str], tool_name_str: str) -> None:
+    unknown = [str(k) for k in arguments.keys() if k not in allowed]
+    if unknown:
+        raise UndogenError(f'Unknown argument(s) for {tool_name_str}: {", ".join(unknown)}')
+
+
+def _parse_optional_bool(arguments: Dict[str, Any], name: str, default: bool = False) -> bool:
+    if name not in arguments:
+        return default
+    value = arguments[name]
+    if not isinstance(value, bool):
+        raise UndogenError(f'Argument "{name}" must be a boolean, got {type(value).__name__}: {value!r}')
+    return value
+
+
+def _parse_optional_int(arguments: Dict[str, Any], name: str, *, min_value: Optional[int] = None) -> Optional[int]:
+    if name not in arguments:
+        return None
+    value = arguments[name]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise UndogenError(f'Argument "{name}" must be an integer, got {type(value).__name__}: {value!r}')
+    if value > _MAX_SAFE_INT or value < -_MAX_SAFE_INT:
+        raise UndogenError(f'Argument "{name}" is out of safe integer range: {value!r}')
+    if min_value is not None and value < min_value:
+        raise UndogenError(f'Argument "{name}" must be >= {min_value}, got {value!r}')
+    return value
+
+
+def _check_bool(value: Any, name: str, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise UndogenError(f'Argument "{name}" must be a boolean, got {type(value).__name__}: {value!r}')
+    return value
+
+
+def _check_int(value: Any, name: str, default: Optional[int] = None, *, min_value: Optional[int] = None) -> Optional[int]:
+    if value is None:
+        return default
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise UndogenError(f'Argument "{name}" must be an integer, got {type(value).__name__}: {value!r}')
+    if value > _MAX_SAFE_INT or value < -_MAX_SAFE_INT:
+        raise UndogenError(f'Argument "{name}" is out of safe integer range: {value!r}')
+    if min_value is not None and value < min_value:
+        raise UndogenError(f'Argument "{name}" must be >= {min_value}, got {value!r}')
+    return value
+
+
+def _check_str(value: Any, name: str, default: Optional[str] = None) -> Optional[str]:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise UndogenError(f'Argument "{name}" must be a string, got {type(value).__name__}: {value!r}')
+    return value
+
+
 def _kw(func: Callable[..., Any]) -> Callable[[Dict[str, Any], bool], Any]:
     """Adapt a keyword function to run(arguments, approved); the model's arguments can't reach `approved`."""
-    return lambda arguments, approved: func(**{k: v for k, v in (arguments or {}).items() if isinstance(k, str) and k.isidentifier()})
+
+    def run(arguments: Dict[str, Any], _approved: bool) -> Any:
+        if arguments is not None and not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        return func(**{k: v for k, v in (arguments or {}).items() if isinstance(k, str) and k.isidentifier()})
+
+    return run
 
 
 def tool_name(operation_id: str, taken: Set[str]) -> str:
@@ -74,19 +140,24 @@ def matches_only(op_id: str, only: Optional[List[str]]) -> bool:
 
 
 def describe_entry(e: dict) -> dict:
+    req = e["request"]
+    req_path = redact_path_for_display(req["path"], req.get("pathTemplate"), req.get("params"))
     inv = e.get("inverse")
+    inv_path = redact_path_for_display(inv["path"], inv.get("pathTemplate"), inv.get("params")) if inv else None
     out = {
         "seq": e["seq"],
         "operationId": e["operationId"],
-        "request": f"{e['request']['method'].upper()} {e['request']['path']}",
+        "request": f"{req['method'].upper()} {req_path}",
         "status": e["status"],
         "reversibility": e["plan"]["reversibility"],
-        "undo": f"{inv['method'].upper()} {inv['path']}" if inv else ("nothing to undo" if e["plan"]["strategy"] == "no-side-effects" else None),
+        "undo": f"{inv['method'].upper()} {inv_path}" if inv else ("nothing to undo" if e["plan"]["strategy"] == "no-side-effects" else None),
     }
     if e.get("outcome"):
         out["outcome"] = e["outcome"]  # 'unknown': the request didn't finish, so it may or may not have happened
     if e.get("undoError"):
         out["undoError"] = e["undoError"]
+    if e.get("undoWarnings"):
+        out["undoWarnings"] = e["undoWarnings"]
     return out
 
 
@@ -205,25 +276,48 @@ def _compact(client: UndoableClient, per_op: List["ToolDefinition"]) -> List["To
     rank = _search_index(client, per_op)
 
     def find(name: Any) -> "ToolDefinition":
-        t = by_key.get(str(name or ""))
+        if not isinstance(name, str) or not name:
+            raise UndogenError(f'Argument "operation" must be a non-empty string, got {type(name).__name__}: {name!r}')
+        t = by_key.get(name)
         if t is None:
             raise UndogenError(f'Unknown operation "{name}". Use undogen_search to find one.')
         return t
+
+    def operation_needs_approval(arguments: Dict[str, Any]) -> bool:
+        if not isinstance(arguments, dict):
+            return True
+        name = arguments.get("operation")
+        if not isinstance(name, str) or not name:
+            return True
+        t = by_key.get(name)
+        # Fail closed if the target operation is unknown or missing.
+        return True if t is None else bool(t.needs_approval)
 
     def brief(t: "ToolDefinition") -> dict:
         op = client.bundle.operations[t.operation_id]
         return {"operation": t.name, "route": f"{op['method'].upper()} {op['path']}", "description": t.description}
 
-    def search(query: str = "", limit: int = 10, **_: Any) -> dict:
-        return {"results": [brief(t) for t in rank(query)[:limit]]}
+    def search(query: Optional[str] = "", limit: Optional[int] = 10, **_: Any) -> dict:
+        q = _check_str(query, "query", default="")
+        n = _check_int(limit, "limit", default=10)
+        if n < 0:
+            raise UndogenError(f'Argument "limit" must be non-negative, got {n}')
+        return {"results": [brief(t) for t in rank(q)[:n]]}
 
-    def describe(operation: str = "", **_: Any) -> dict:
+    def describe(operation: Any = "", **_: Any) -> dict:
         t = find(operation)
         return {**brief(t), "input": t.input_schema, "annotations": t.annotations}
 
     def call(arguments: Dict[str, Any], approved: bool) -> dict:
-        given = arguments.get("input")
-        return find(arguments.get("operation")).run(dict(given) if isinstance(given, dict) else {}, approved)
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        if "input" in arguments:
+            given = arguments["input"]
+            if not isinstance(given, dict):
+                raise UndogenError(f'Argument "input" must be an object, got {type(given).__name__}: {given!r}')
+        else:
+            given = {}
+        return find(arguments.get("operation")).run(dict(given), approved)
 
     return [
         ToolDefinition(
@@ -247,6 +341,7 @@ def _compact(client: UndoableClient, per_op: List["ToolDefinition"]) -> List["To
             annotations={"title": "Call an operation", "destructiveHint": True, "openWorldHint": True},
             run=call,
             needs_approval=any(t.needs_approval for t in per_op),
+            needs_approval_for=operation_needs_approval,
         ),
     ]
 
@@ -275,12 +370,21 @@ def tool_definitions(
 
         def make_run(_op: dict) -> Callable[[Dict[str, Any], bool], Any]:
             def run(args: Dict[str, Any], approved: bool) -> dict:
+                if args is not None and not isinstance(args, dict):
+                    raise UndogenError(f"Tool arguments must be an object, got {type(args).__name__}")
+                args = args or {}
                 params = {p: args[p] for p in _op["pathParams"] if p in args}
+                raw_query = args.get("query")
+                if raw_query is not None and not isinstance(raw_query, dict):
+                    raise UndogenError(f'Argument "query" must be an object, got {type(raw_query).__name__}: {raw_query!r}')
+                raw_headers = args.get("headers")
+                if raw_headers is not None and not isinstance(raw_headers, dict):
+                    raise UndogenError(f'Argument "headers" must be an object, got {type(raw_headers).__name__}: {raw_headers!r}')
                 # Only declared header parameters: a tool call must not override Authorization or other headers.
                 allowed = {h["name"].lower(): h["name"] for h in _op.get("headerParams") or []}
-                given = args.get("headers") if isinstance(args.get("headers"), dict) else {}
+                given = raw_headers or {}
                 headers = {allowed[k.lower()]: str(v) for k, v in given.items() if k.lower() in allowed and v is not None} or None
-                res = client.call(_op["id"], params=params, body=args.get("body"), query=args.get("query"), headers=headers, approved=approved)
+                res = client.call(_op["id"], params=params, body=args.get("body"), query=raw_query, headers=headers, approved=approved)
                 out = {"status": res["status"], "data": res["data"]}
                 if res.get("entry"):
                     out["journal"] = describe_entry(res["entry"])
@@ -311,7 +415,13 @@ def tool_definitions(
     if not undo_tools:
         return tools
 
-    def undo(seq: Optional[int] = None, force: bool = False, cascade: bool = False, **_: Any) -> dict:
+    def undo_run(arguments: Dict[str, Any], _approved: bool) -> dict:
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        _assert_allowed_keys(arguments, {"seq", "force", "cascade"}, "undogen_undo")
+        seq = _parse_optional_int(arguments, "seq", min_value=1)
+        force = _parse_optional_bool(arguments, "force", default=False)
+        cascade = _parse_optional_bool(arguments, "cascade", default=False)
         # Agents act on their own session only: a persisted journal also holds earlier sessions' writes.
         mine = [e for e in client.journal if e.get("session") == client.session]
         entry = (
@@ -332,17 +442,37 @@ def tool_definitions(
         res = client.undo(entry, force=force, cascade=cascade, cascade_within=client.session)
         return {"status": res["status"], **({"journal": describe_entry(entry)} if entry else {})}
 
-    def undo_all(force: bool = False, to: Optional[int] = None, **_: Any) -> dict:
+    def undo_all_run(arguments: Dict[str, Any], _approved: bool) -> dict:
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        _assert_allowed_keys(arguments, {"to", "force"}, "undogen_undo_all")
+        force = _parse_optional_bool(arguments, "force", default=False)
+        to = _parse_optional_int(arguments, "to", min_value=0)
         r = client.undo_all(force=force, after=to, session=client.session)
         return {
             "undone": [describe_entry(e) for e in r["undone"]],
             "failed": [{**describe_entry(f["entry"]), "error": str(f["error"])} for f in r["failed"]],
         }
 
-    def journal(**_: Any) -> dict:
+    def checkpoint_run(arguments: Dict[str, Any], _approved: bool) -> dict:
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        _assert_allowed_keys(arguments, set(), "undogen_checkpoint")
+        return {"checkpoint": client.checkpoint()}
+
+    def journal_run(arguments: Dict[str, Any], _approved: bool) -> dict:
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        _assert_allowed_keys(arguments, set(), "undogen_journal")
         return {"entries": [describe_entry(e) for e in client.journal if e.get("session") == client.session]}
 
-    def preview(tool: str = "", **_: Any) -> dict:
+    def preview_run(arguments: Dict[str, Any], _approved: bool) -> dict:
+        if not isinstance(arguments, dict):
+            raise UndogenError(f"Tool arguments must be an object, got {type(arguments).__name__}")
+        _assert_allowed_keys(arguments, {"tool"}, "undogen_preview")
+        if "tool" not in arguments or not isinstance(arguments["tool"], str) or not arguments["tool"]:
+            raise UndogenError(f'Argument "tool" must be a non-empty string, got {arguments.get("tool")!r}')
+        tool = arguments["tool"]
         match = next((t for t in per_operation if t.name == tool or t.operation_id == tool), None)
         op = client.bundle.operations.get(match.operation_id if match and match.operation_id else tool)
         if op is None:
@@ -384,7 +514,7 @@ def tool_definitions(
                 "required": [],
             },
             annotations={"title": "Undo a write", "destructiveHint": True, "openWorldHint": True},
-            run=_kw(undo),
+            run=undo_run,
         ),
         ToolDefinition(
             name="undogen_undo_all",
@@ -401,7 +531,7 @@ def tool_definitions(
                 "required": [],
             },
             annotations={"title": "Undo all writes", "destructiveHint": True, "openWorldHint": True},
-            run=_kw(undo_all),
+            run=undo_all_run,
         ),
         ToolDefinition(
             name="undogen_checkpoint",
@@ -411,7 +541,7 @@ def tool_definitions(
             ),
             input_schema={"type": "object", "properties": {}, "required": []},
             annotations={"title": "Checkpoint", "readOnlyHint": True},
-            run=lambda arguments, approved: {"checkpoint": client.checkpoint()},
+            run=checkpoint_run,
         ),
         ToolDefinition(
             name="undogen_preview",
@@ -425,14 +555,14 @@ def tool_definitions(
                 "required": ["tool"],
             },
             annotations={"title": "Preview undo", "readOnlyHint": True},
-            run=_kw(preview),
+            run=preview_run,
         ),
         ToolDefinition(
             name="undogen_journal",
             description="List the writes made so far, whether each can be undone, and how.",
             input_schema={"type": "object", "properties": {}, "required": []},
             annotations={"title": "Journal", "readOnlyHint": True},
-            run=_kw(journal),
+            run=journal_run,
         ),
     ]
     return tools
