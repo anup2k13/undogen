@@ -42,5 +42,7 @@ python3 -m venv "$work/py"
 wheel="$(unzip -l "$work"/pydist/*.whl)"
 grep -q 'dist-info/licenses/LICENSE\|dist-info/LICENSE' <<< "$wheel" || { echo "wheel has no LICENSE"; exit 1; }
 "$work/py/bin/pip" install --quiet "$work"/pydist/*.whl
-(cd "$work" && "$work/py/bin/python" -c "import undogen, undogen.adapters.langchain, undogen.adapters.openai_agents; print('   ok: wheel', undogen.__version__)")
+py_ver="$(cd "$work" && "$work/py/bin/python" -c "import undogen, undogen.adapters.langchain, undogen.adapters.openai_agents; print(undogen.__version__)")"
+test "$py_ver" = "$(node -p "require('$root/package.json').version")"
+echo "   ok: wheel $py_ver"
 rm -rf "$root/python/build" "$root"/python/*.egg-info
