@@ -668,14 +668,25 @@ def test_async_p0_p1_cancellation_ownership_and_prune(bundle_path, children_bund
 
         inner_task = asyncio.create_task(failing_inner())
         await started_fail.wait()
-        outer_task = asyncio.create_task(_await_shielded(inner_task))
+        caught_shield = {}
+
+        async def run_shielded():
+            try:
+                return await _await_shielded(inner_task)
+            except asyncio.CancelledError as exc:
+                caught_shield["exc"] = exc
+                raise
+
+        outer_task = asyncio.create_task(run_shielded())
         await asyncio.sleep(0)
         outer_task.cancel()
         await asyncio.sleep(0)
         rel_fail.set()
-        with pytest.raises(asyncio.CancelledError) as exc_shield:
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(outer_task, timeout=5.0)
-        assert isinstance(exc_shield.value.__cause__, RuntimeError)
+        assert isinstance(caught_shield.get("exc"), asyncio.CancelledError)
+        assert isinstance(caught_shield["exc"].__cause__, RuntimeError)
+        assert inner_task.done() and not inner_task.cancelled()
         assert c_stale_h3._sync.remap_id("todoId", old_h3) == "ASYNC_WINNER_ID"
 
         # P3-H4 (async): cross-session dependent written right before parent DELETE is refused before send!
